@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import assistant_fast
+from commands import replies_spoken_by_default
 from tools import configure_runtime, shutdown_browser
 
 HOST = "127.0.0.1"
@@ -25,6 +26,7 @@ PORT = 8000
 app = FastAPI(title="Local Voice Assistant")
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 speech_until = 0.0
+speech_enabled = replies_spoken_by_default()
 
 
 @app.middleware("http")
@@ -67,8 +69,9 @@ def ui_speak(text: str) -> None:
     """The browser speaks the text (Telugu or English voice); the backend only
     pauses its microphone for a moment so it does not hear itself."""
     global speech_until
-    speech_until = time.time() + min(12.0, 0.6 + 0.08 * len(text))
-    publish("speech.say", {"text": text})
+    if speech_enabled:
+        speech_until = time.time() + min(12.0, 0.6 + 0.08 * len(text))
+        publish("speech.say", {"text": text})
     publish("state.changed", {"state": "speaking", "detail": "Speaking"})
     publish("state.changed", {"state": "ready", "detail": "Ready"})
 
@@ -102,6 +105,10 @@ class ChatRequest(BaseModel):
 class ConfirmRequest(BaseModel):
     approved: bool
     id: str | None = None
+
+
+class SpeechRequest(BaseModel):
+    enabled: bool
 
 
 class SearchRequest(BaseModel):
@@ -356,6 +363,19 @@ def confirm(request: ConfirmRequest) -> dict[str, Any]:
     confirmation_result = request.approved
     confirmation_event.set()
     return {"approved": request.approved}
+
+
+@app.get("/api/speech")
+def speech_status() -> dict[str, bool]:
+    return {"enabled": speech_enabled}
+
+
+@app.post("/api/speech")
+def set_speech(request: SpeechRequest) -> dict[str, bool]:
+    """Turn spoken replies on or off from the page's speaker button."""
+    global speech_enabled
+    speech_enabled = request.enabled
+    return {"enabled": speech_enabled}
 
 
 @app.get("/api/events")

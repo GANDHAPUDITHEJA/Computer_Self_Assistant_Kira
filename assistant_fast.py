@@ -19,10 +19,11 @@ import pyttsx3
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from commands import normalize_command, wants_local_search
-from tools import TOOLS, configure_runtime, run_tool, shutdown_browser
-
+# Load .env BEFORE importing tools: tools.py reads CHROME_PROFILE_DIR at import time.
 load_dotenv()
+
+from commands import normalize_command, replies_spoken_by_default, wants_local_search  # noqa: E402
+from tools import TOOLS, configure_runtime, run_tool, shutdown_browser  # noqa: E402
 
 # ---------------- configuration ----------------
 Provider = dict[str, str | None]
@@ -82,6 +83,8 @@ _tts.setProperty("rate", 180)
 
 def speak(text: str) -> None:
     print(f"Assistant: {text}")
+    if not replies_spoken_by_default():
+        return  # SPEAK_REPLIES=false: text only
     _tts.say(text)
     _tts.runAndWait()
 

@@ -11,6 +11,7 @@ Note: Python's \\b does not work next to Telugu vowel signs, so the patterns
 below use (?=\\s|$) instead.
 """
 
+import os
 import re
 
 _ZERO_WIDTH = dict.fromkeys(map(ord, "\u200c\u200d"))
@@ -98,3 +99,9 @@ def wants_local_search(text: str) -> bool:
     if re.search(r"\b(?:in|inside)\s+(?:this|the\s+current)\s+folder\b|\bsearch\s+here\b", lowered):
         return True
     return bool(re.match(r"^(?:please\s+)?find\b", lowered))
+
+
+def replies_spoken_by_default() -> bool:
+    """SPEAK_REPLIES in .env: false / 0 / off / no turns Kira's spoken replies off."""
+    value = os.environ.get("SPEAK_REPLIES", "true").strip().lower()
+    return value not in {"0", "false", "off", "no"}

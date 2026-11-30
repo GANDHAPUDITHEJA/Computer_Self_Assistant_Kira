@@ -44,7 +44,7 @@ It runs on your own computer. The language models and speech recognition can be 
 
 | Mode | What you get |
 |---|---|
-| Web UI (recommended) | A page in your browser with a chat, mic button and confirm buttons. |
+| Web UI (recommended) | A page in your browser with a chat, mic button, confirm buttons and a speaker button to mute Kira's voice. |
 | Terminal | Type commands, or add `--voice` to use the microphone and the wake word "Kira". |
 | Docker | The web UI with typed chat only. Searches and YouTube come back as clickable links. It cannot control your laptop. |
 
@@ -201,10 +201,19 @@ Keep `127.0.0.1:` in the port mapping so the page stays private to your computer
 | `STT_LANGUAGE` | `te` Telugu (default), `en` English only, empty = auto-detect. |
 | `STT_PROMPT` | Hint words that keep app names like YouTube and Gmail in English letters. |
 | `LOCAL_WHISPER_SIZE` | `base`, `small` (default) or `medium` for local speech recognition. |
+| `SPEAK_REPLIES` | `true` (default) or `false`. `false` turns Kira's spoken replies off in the terminal and the web UI; replies still appear as text. |
 | `CHROME_PROFILE_DIR` | Folder for the Chrome profile Kira controls (default in `.env.example`: `kira_chrome_profile`). |
 | `CHROME_PATH` | Only if Kira cannot find Chrome by itself. |
 
-## 5. Things you can say
+## 5. Turning Kira's voice off
+
+- **Web UI:** click the speaker button at the top right of the page. It switches between voice on and voice off, and takes effect immediately.
+- **Always off:** put `SPEAK_REPLIES=false` in `.env` and restart Kira (in Docker: `docker compose up -d --force-recreate`).
+- **Terminal:** the same `.env` setting. Replies are still printed on screen.
+
+This only silences Kira's replies. You can still speak to Kira with the microphone.
+
+## 6. Things you can say
 
 - "play Kesariya on YouTube" / "అరిజిత్ సింగ్ పాట ప్లే చెయ్యి"
 - "search petrol rate today" / "ఈ రోజు పెట్రోల్ రేటు సెర్చ్ చెయ్యి" (opens Google)
@@ -216,7 +225,7 @@ Keep `127.0.0.1:` in the port mapping so the page stays private to your computer
 
 Email uses `contacts.json`, for example `{"rahul": "rahul@example.com", "రాహుల్": "rahul@example.com"}`.
 
-## 6. Privacy
+## 7. Privacy
 
 - With `STT=groq`, your audio goes to Groq. Your text commands and tool results go to the LLM
   provider you use (Groq, OpenRouter, or your custom server).
@@ -225,7 +234,7 @@ Email uses `contacts.json`, for example `{"rahul": "rahul@example.com", "రా�
   assistant is told never to say them.
 - `.env`, `contacts.json` and the Chrome profile folder hold private data and are git-ignored.
 
-## 7. Tests
+## 8. Tests
 
 ```
 pip install -r requirements.txt
@@ -236,21 +245,21 @@ Three YouTube tests in `tests/test_tools_youtube.py` failed when I ran the suite
 without access to YouTube. I could not check them on Windows, so run them there; if they still
 fail on your machine, treat that as a bug to look into.
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Problem | What to do |
 |---|---|
 | Chrome opens but Kira cannot control it, or "Chrome did not start" | Chrome 136+ ignores the debugging port on its normal profile. Make sure `.env` has `CHROME_PROFILE_DIR=kira_chrome_profile`, close the Chrome window Kira opened, and try again. To check, open http://127.0.0.1:9222/json/version while Kira's Chrome is open: it should show text. |
 | "Chrome not found. Set CHROME_PATH in .env" | Install Google Chrome, or set `CHROME_PATH` to `chrome.exe`. In Docker this message is replaced by links. |
 | "No Telugu voice found" in the page | Install a Telugu voice: Windows Settings > Time & language > Speech. Replies still show as text. |
-| No sound from replies | Click anywhere on the page once; Chrome only speaks after you interact with it. |
+| No sound from replies | Check the speaker button at the top right is not muted, and that `SPEAK_REPLIES` is not `false`. Click anywhere on the page once; Chrome only speaks after you interact with it. |
 | Microphone does not work | Allow microphone access for Chrome and Windows. Docker cannot use your microphone. |
 | "Sorry, I couldn't reach any AI provider" | Check the API keys in `.env`, then restart. After editing `.env` in Docker, run `docker compose up -d --force-recreate`. |
 | Port 8000 already in use | Stop the other program, or start with `--port 8001` (the `npm run dev` UI expects 8000). |
 | `pip install` fails | Activate the venv first (`(venv)` in the prompt) and use Python 3.10 or newer. |
 | Docker shows `unhealthy` | Run `docker compose logs --tail 60` and read the last lines. |
 
-## 9. Limits
+## 10. Limits
 
 - **Windows is the main target.** macOS and Linux are partly supported and less tested.
 - Browser control needs Google Chrome installed.

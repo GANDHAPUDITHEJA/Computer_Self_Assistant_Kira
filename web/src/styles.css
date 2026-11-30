@@ -174,3 +174,7 @@ button { cursor: pointer; }
   .bottom { grid-template-rows: 60px 24px 56px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; scroll-behavior: auto !important; } }
+.bubble a { color: #1a56db; font-weight: 600; text-decoration: underline; }
+.topbar-right { display: flex; align-items: center; gap: 12px; }
+.voice-toggle { width: 32px; height: 32px; border: 0; border-radius: 50%; background: #eff0f3; font-size: 16px; line-height: 1; }
+.voice-toggle[aria-pressed="true"] { background: #fde7e5; }

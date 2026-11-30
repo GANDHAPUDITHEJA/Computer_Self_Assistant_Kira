@@ -26,8 +26,27 @@ function pickVoice(lang: string): SpeechSynthesisVoice | undefined {
   );
 }
 
+// Turns web addresses in a message into short clickable links that open in a new tab.
+function renderText(text: string) {
+  return text.split(/(https?:\/\/[^\s]+)/g).map((part, index) => {
+    if (!/^https?:\/\//.test(part)) return part;
+    let label = part;
+    try {
+      label = `Open ${new URL(part).hostname.replace(/^www\./, "")}`;
+    } catch {
+      /* keep the raw text */
+    }
+    return (
+      <a key={index} href={part} target="_blank" rel="noopener noreferrer">
+        {label}
+      </a>
+    );
+  });
+}
+
 // Speaks a reply with a Telugu voice for Telugu text and an English voice otherwise.
-function speak(text: string, onHint: (message: string) => void) {
+function speak(rawText: string, onHint: (message: string) => void) {
+  const text = rawText.replace(/https?:\/\/\S+/g, "").trim(); // never read a web address aloud
   if (!text || !("speechSynthesis" in window)) return;
   const lang = /[\u0C00-\u0C7F]/.test(text) ? "te-IN" : "en-IN";
   const voice = pickVoice(lang);
@@ -55,6 +74,7 @@ export default function App() {
   const [searching, setSearching] = useState(false);
   const [folderScope, setFolderScope] = useState<FolderScope>({ name: null, path: null });
   const [voiceHint, setVoiceHint] = useState("");
+  const [voiceOn, setVoiceOn] = useState(true);
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -186,6 +206,31 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    fetch("/api/speech")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (data) setVoiceOn(Boolean(data.enabled));
+      })
+      .catch(() => undefined);
+  }, []);
+
+  async function toggleVoice() {
+    const next = !voiceOn;
+    setVoiceOn(next);
+    setVoiceHint("");
+    if (!next && "speechSynthesis" in window) window.speechSynthesis.cancel();
+    try {
+      await fetch("/api/speech", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: next }),
+      });
+    } catch {
+      /* the button still mutes this page */
+    }
+  }
+
   async function openSearchResult(index: number) {
     const response = await fetch("/api/search/open", {
       method: "POST",
@@ -219,7 +264,19 @@ export default function App() {
             Search
           </button>
         </form>
-        <span className="status-dot" aria-label={detail} />
+        <div className="topbar-right">
+          <button
+            type="button"
+            className="voice-toggle"
+            onClick={toggleVoice}
+            aria-pressed={!voiceOn}
+            aria-label={voiceOn ? "Mute Kira's voice" : "Turn on Kira's voice"}
+            title={voiceOn ? "Voice replies are on. Click to mute." : "Voice replies are off. Click to turn on."}
+          >
+            {voiceOn ? "\u{1F50A}" : "\u{1F507}"}
+          </button>
+          <span className="status-dot" aria-label={detail} />
+        </div>
       </header>
 
       {(searchResults.length > 0 || searchMessage) && (
@@ -249,7 +306,7 @@ export default function App() {
         )}
         {turns.map((turn) => (
           <article className={`turn ${turn.role}`} key={turn.id}>
-            <div className="bubble">{turn.text}</div>
+            <div className="bubble">{renderText(turn.text)}</div>
           </article>
         ))}
         {confirmation && (
