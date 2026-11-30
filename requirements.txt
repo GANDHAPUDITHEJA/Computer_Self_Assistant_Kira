@@ -1,0 +1,14 @@
+ollama
+playwright
+pyautogui
+pyttsx3
+sounddevice
+numpy
+faster-whisper
+openai
+python-dotenv
+keyring
+fastapi
+uvicorn
+pywin32; sys_platform == "win32"
+pytest

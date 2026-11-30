@@ -1,0 +1,16 @@
+services:
+  kira:
+    build: .
+    image: kira-assistant:latest
+    env_file: .env
+    ports:
+      # 127.0.0.1 on the left keeps it private to this computer. Do not remove it.
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    # To use Ollama running on your computer instead of Groq/OpenRouter, put this in .env:
+    #   PROVIDER_ORDER=custom
+    #   CUSTOM_BASE_URL=http://host.docker.internal:11434/v1
+    #   CUSTOM_MODEL=qwen2.5:7b
+    #   CUSTOM_API_KEY=ollama
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

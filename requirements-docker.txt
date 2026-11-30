@@ -1,0 +1,12 @@
+# Container build: no Windows-only packages, and no local Whisper / microphone libraries
+# (a container cannot reach your microphone anyway).
+playwright
+pyautogui
+pyttsx3
+numpy
+openai
+python-dotenv
+keyring
+fastapi
+uvicorn
+sounddevice
