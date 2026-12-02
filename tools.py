@@ -556,12 +556,16 @@ def play_youtube(song: str) -> str:
     if OS == "Windows":
         if _port_open():
             try:
-                page = _get_page()
+                page = _find_existing_page("youtube.com") or _get_page()
                 page.bring_to_front()
-                page.goto(search_url, wait_until="domcontentloaded", timeout=15000)
-                page.wait_for_selector("ytd-video-renderer a#video-title", timeout=15000)
-                page.locator("ytd-video-renderer a#video-title").first.click()
-                page.wait_for_selector("video", timeout=15000)
+                page.goto(search_url, wait_until="commit", timeout=5000)
+                result_selector = (
+                    "ytd-video-renderer a#video-title, "
+                    "ytd-rich-item-renderer a#video-title"
+                )
+                page.wait_for_selector(result_selector, timeout=5000)
+                page.locator(result_selector).first.click(timeout=3000)
+                page.wait_for_selector("video", timeout=3000)
                 page.evaluate("document.querySelector('video')?.play()")
                 _remember_tab(page.url, page.title())
                 return f"Playing {song} on YouTube."
@@ -570,9 +574,11 @@ def play_youtube(song: str) -> str:
         try:
             watch_url = _first_youtube_watch_url(song)
             if watch_url:
-                subprocess.Popen([_chrome_path(), watch_url])
-                _remember_tab(watch_url)
-                return f"Opened and started the top YouTube result for {song}."
+                playback_url = watch_url + "&autoplay=1"
+                if not _navigate_existing_youtube_window(playback_url):
+                    _launch_controlled_chrome(playback_url)
+                _remember_tab(playback_url)
+                return f"Opened and started the first YouTube result for {song}."
         except Exception:
             pass
         _remember_tab(search_url)

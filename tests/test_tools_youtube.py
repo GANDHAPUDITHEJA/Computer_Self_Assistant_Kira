@@ -298,7 +298,7 @@ class YouTubeNavigationTests(unittest.TestCase):
         with (
             patch.object(tools, "OS", "Windows"),
             patch.object(tools, "_port_open", return_value=True),
-            patch.object(tools, "_find_existing_page", return_value=self.page),
+            patch.object(tools, "_find_existing_page", return_value=self.page) as find_page,
             patch.object(tools, "_get_page") as get_page,
             patch.object(tools, "_remember_tab"),
             patch.object(tools, "_first_youtube_watch_url") as scrape_search,
@@ -307,6 +307,7 @@ class YouTubeNavigationTests(unittest.TestCase):
             result = tools.play_youtube("nattu nattu song")
 
         self.assertEqual(result, "Playing nattu nattu song on YouTube.")
+        find_page.assert_called_once_with("youtube.com")
         self.page.goto.assert_called_once_with(
             "https://www.youtube.com/results?search_query="
             + quote("nattu nattu song"),
@@ -317,6 +318,7 @@ class YouTubeNavigationTests(unittest.TestCase):
             call(result_selector, timeout=5000),
             call("video", timeout=3000),
         ])
+        self.page.locator.assert_called_once_with(result_selector)
         self.page.locator.return_value.first.click.assert_called_once_with(timeout=3000)
         self.page.evaluate.assert_called_once()
         get_page.assert_not_called()
@@ -327,7 +329,7 @@ class YouTubeNavigationTests(unittest.TestCase):
         watch_url = "https://www.youtube.com/watch?v=abcdefghijk"
         with (
             patch.object(tools, "OS", "Windows"),
-            patch.object(tools, "_wait_for_browser_port", return_value=False),
+            patch.object(tools, "_port_open", return_value=False),
             patch.object(tools, "_first_youtube_watch_url", return_value=watch_url) as first_result,
             patch.object(tools, "_navigate_existing_youtube_window", return_value=True) as navigate,
             patch.object(tools, "_launch_controlled_chrome") as launch,
@@ -345,7 +347,7 @@ class YouTubeNavigationTests(unittest.TestCase):
         watch_url = "https://www.youtube.com/watch?v=abcdefghijk"
         with (
             patch.object(tools, "OS", "Windows"),
-            patch.object(tools, "_wait_for_browser_port", return_value=False),
+            patch.object(tools, "_port_open", return_value=False),
             patch.object(tools, "_first_youtube_watch_url", return_value=watch_url),
             patch.object(tools, "_navigate_existing_youtube_window", return_value=False),
             patch.object(tools, "_launch_controlled_chrome") as launch,

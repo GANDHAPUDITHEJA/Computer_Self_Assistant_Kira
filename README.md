@@ -241,10 +241,6 @@ pip install -r requirements.txt
 python -m pytest tests
 ```
 
-Three YouTube tests in `tests/test_tools_youtube.py` failed when I ran the suite on Linux
-without access to YouTube. I could not check them on Windows, so run them there; if they still
-fail on your machine, treat that as a bug to look into.
-
 ## 9. Troubleshooting
 
 | Problem | What to do |

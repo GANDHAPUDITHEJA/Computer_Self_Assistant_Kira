@@ -24,6 +24,7 @@ dist/
 
 # Browser automation profile and local state
 chrome_profile/
+kira_chrome_profile/
 .browser_state.json
 
 # Local Azure and editor state
