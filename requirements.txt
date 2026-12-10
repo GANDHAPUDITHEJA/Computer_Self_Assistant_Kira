@@ -2,6 +2,8 @@ ollama
 playwright
 pyautogui
 pyttsx3
+httpx
+playsound3
 sounddevice
 numpy
 faster-whisper

@@ -82,3 +82,28 @@ def test_wake_word_in_telugu_script(assistant):
     assert module._extract_wake_command("హే కిరా యూట్యూబ్ ఓపెన్ చెయ్యి") == "యూట్యూబ్ ఓపెన్ చెయ్యి"
     assert module._extract_wake_command("hey kira play music") == "play music"
     assert module._extract_wake_command("play music") is None
+
+
+def test_selects_available_female_desktop_voice(assistant):
+    module, _ = assistant
+
+    class Engine:
+        voices = [
+            types.SimpleNamespace(name="Microsoft David", id="david"),
+            types.SimpleNamespace(name="Microsoft Zira Natural", id="zira-natural"),
+        ]
+
+        def __init__(self):
+            self.selected_voice = None
+
+        def getProperty(self, name):
+            assert name == "voices"
+            return self.voices
+
+        def setProperty(self, name, value):
+            assert name == "voice"
+            self.selected_voice = value
+
+    engine = Engine()
+    assert module._select_female_tts_voice(engine)
+    assert engine.selected_voice == "zira-natural"

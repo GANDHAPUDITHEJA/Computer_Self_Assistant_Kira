@@ -3,6 +3,7 @@
 playwright
 pyautogui
 pyttsx3
+httpx
 numpy
 openai
 python-dotenv

@@ -14,6 +14,7 @@ import re
 import time
 import wave
 from pathlib import Path
+from typing import Any
 
 import pyttsx3
 from dotenv import load_dotenv
@@ -66,35 +67,74 @@ PROVIDER_ORDER, PROVIDERS = _load_provider_config()
 STT_MODE = os.getenv("STT", "groq")
 GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 # "te" = Telugu, "en" = English only, "" = let Whisper auto-detect.
-STT_LANGUAGE = os.getenv("STT_LANGUAGE", "te")
-# Keeps English app names (YouTube, Gmail...) in Roman letters.
+STT_LANGUAGE = os.getenv("STT_LANGUAGE", "")
+# Helps preserve app names and common Telugu command words in transcripts.
 STT_PROMPT = os.getenv(
     "STT_PROMPT",
-    "Kira, play, search, open, close, YouTube, Google, Gmail, WhatsApp, Chrome, Notepad, email.",
+    "Kira, play, search, open, close, YouTube, Google, Gmail, WhatsApp, Chrome, Notepad, email, "
+    "చెయ్యి, ఓపెన్, ప్లే, సెర్చ్.",
 )
 LOCAL_WHISPER_SIZE = os.getenv("LOCAL_WHISPER_SIZE", "small")
 KEYRING_SERVICE = "voice_assistant"
 VOICE_MODE = False
 
 # ---------------- output ----------------
+_FEMALE_VOICE_HINTS = (
+    "female", "zira", "aria", "jenny", "samantha", "susan", "heera", "shruti",
+    "swara", "lekha", "vani", "neelam", "hazel", "eva", "siri", "ava", "kendra",
+    "laura", "tessa", "karen", "moira", "sonia", "priya",
+)
+_NATURAL_VOICE_HINTS = ("neural", "natural", "online", "premium")
+
+
+def _select_female_tts_voice(engine: Any) -> bool:
+    get_property = getattr(engine, "getProperty", None)
+    if get_property is None:
+        return False
+    voices = get_property("voices") or []
+    candidates = []
+    for voice in voices:
+        voice_id = getattr(voice, "id", None)
+        if not voice_id:
+            continue
+        label = f"{getattr(voice, 'name', '')} {voice_id}".casefold()
+        if any(hint in label for hint in _FEMALE_VOICE_HINTS):
+            natural_score = sum(hint in label for hint in _NATURAL_VOICE_HINTS)
+            candidates.append((natural_score, voice_id))
+    if not candidates:
+        return False
+    _, voice_id = max(candidates)
+    engine.setProperty("voice", voice_id)
+    return True
+
+
 _tts = pyttsx3.init()
-_tts.setProperty("rate", 180)
+_tts.setProperty("rate", 165)
+_select_female_tts_voice(_tts)
 
 
 def speak(text: str) -> None:
     print(f"Assistant: {text}")
     if not replies_spoken_by_default():
         return  # SPEAK_REPLIES=false: text only
-    _tts.say(text)
-    _tts.runAndWait()
+    from edge_tts_space import EdgeTTSUnavailable, play
+
+    try:
+        play(text)
+    except EdgeTTSUnavailable as error:
+        print(f"[{error}; using the installed system voice]")
+        _tts.say(text)
+        _tts.runAndWait()
 
 
 # ---------------- brain ----------------
 SYSTEM = (
     "You are a voice assistant running on the user's laptop. "
-    "The user may speak English, Telugu, or a mix of both (Tenglish), and the "
-    "speech transcript may contain mistakes. Understand all of them. "
-    "Reply in one short, simple sentence in the same language the user used. "
+    "The user may speak English, Telugu, or a mix of both (Tenglish), and speech "
+    "recognition may make mistakes. Use context to understand natural phrasing "
+    "and likely transcription errors. Be warm, clear, and conversational, keeping "
+    "spoken replies concise and in the user's language. If a request is genuinely "
+    "ambiguous, ask one brief question before acting. "
     "Use the tools whenever the user asks you to do something on the computer. "
     "When the user asks to email someone, use compose_email. Write a complete, "
     "polite email based on the user's request, preserving their details and not "

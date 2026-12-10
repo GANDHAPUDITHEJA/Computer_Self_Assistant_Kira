@@ -12,7 +12,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -66,8 +66,7 @@ def publish(event: str, data: dict[str, Any]) -> None:
 
 
 def ui_speak(text: str) -> None:
-    """The browser speaks the text (Telugu or English voice); the backend only
-    pauses its microphone for a moment so it does not hear itself."""
+    """Ask the browser to speak and keep the microphone from hearing Kira."""
     global speech_until
     if speech_enabled:
         speech_until = time.time() + min(12.0, 0.6 + 0.08 * len(text))
@@ -109,6 +108,10 @@ class ConfirmRequest(BaseModel):
 
 class SpeechRequest(BaseModel):
     enabled: bool
+
+
+class SpeechSynthesisRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
 
 
 class SearchRequest(BaseModel):
@@ -376,6 +379,27 @@ def set_speech(request: SpeechRequest) -> dict[str, bool]:
     global speech_enabled
     speech_enabled = request.enabled
     return {"enabled": speech_enabled}
+
+
+@app.post("/api/speech/synthesize")
+def speech_synthesize(request: SpeechSynthesisRequest) -> Response:
+    global speech_until
+    from edge_tts_space import duration_seconds, synthesize
+
+    speech_until = time.time() + 120
+    duration = min(12.0, 0.6 + 0.08 * len(request.text))
+    try:
+        audio = synthesize(request.text)
+        duration = duration_seconds(audio)
+        return Response(
+            content=audio,
+            media_type="audio/mpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    finally:
+        speech_until = time.time() + duration + 0.5
 
 
 @app.get("/api/events")

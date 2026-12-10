@@ -36,8 +36,8 @@ It runs on your own computer. The language models and speech recognition can be 
   [6] Tool runs               Chrome / YouTube, apps, keyboard and mouse, files,
           |                   volume, Gmail draft ...
           v
-  [7] Reply                   Shown as text and spoken aloud (browser voice in the web UI,
-                              pyttsx3 in the terminal).
+  [7] Reply                   Shown as text and spoken aloud (Edge-TTS Neerja for English
+                              and Shruti for Telugu).
 ```
 
 **Three ways to use it**
@@ -53,8 +53,9 @@ wake word by transcribing short recordings, so it keeps making speech-to-text re
 listens. On a free cloud tier this can hit rate limits; use `STT=local` to avoid that.
 
 **Safety.** Risky actions always ask first. Gmail is never sent for you: Kira opens a pre-filled
-draft and you press Send. The server only listens on your own computer (`127.0.0.1`) and rejects
-requests from other sites.
+draft and you press Send. Edge-TTS sends assistant reply text to the Hugging Face Space to create
+English or Telugu audio; microphone audio is not sent to the Space. The server only listens on your own
+computer (`127.0.0.1`) and rejects requests from other sites.
 
 ---
 
@@ -68,10 +69,10 @@ requests from other sites.
 | Speech-to-text | Whisper: Groq cloud (`whisper-large-v3-turbo` by default) or local `faster-whisper`; microphone via `sounddevice` + `numpy` |
 | Understanding | An LLM with tool calling through the OpenAI-compatible API (`openai` SDK): Groq, OpenRouter, Ollama (local) or any custom endpoint, tried in order |
 | Command shortcuts | Regex router in `assistant_fast.py` + Telugu normaliser in `commands.py` |
-| Text-to-speech | Browser `speechSynthesis` in the web UI; `pyttsx3` in the terminal |
+| Text-to-speech | Edge-TTS via the Hugging Face Space: en-IN-NeerjaNeural for English and te-IN-ShrutiNeural for Telugu. |
 | Browser control | Your installed Google Chrome, controlled with Playwright over the Chrome DevTools Protocol (port 9222) |
 | Desktop control | `pyautogui` (keyboard, mouse, screenshots); `pywin32` for window focus (Windows only) |
-| Secrets and config | `keyring` (your system's credential store) for saved passwords; `python-dotenv` for `.env` |
+| Secrets and config | `keyring` (your system's credential store) for saved passwords; `python-dotenv` for `.env`; `HF_TOKEN` for Edge-TTS |
 | Packaging | Docker (Ubuntu 24.04, `tini`, Xvfb) and docker-compose |
 | Tests | `pytest` |
 
@@ -115,8 +116,10 @@ Then:
 
 1. Open `.env` in Notepad and paste a free Groq key after `GROQ_API_KEY=` (get one at
    console.groq.com). The same key powers the LLM and the speech recognition.
-2. Open `contacts.json` and put in your real contacts (used by the email feature).
-3. Start the web UI:
+2. Add a Hugging Face access token after `HF_TOKEN=` for Edge-TTS English and Telugu speech. Create
+   one at https://huggingface.co/settings/tokens; the token is required to call the Space.
+3. Open `contacts.json` and put in your real contacts (used by the email feature).
+4. Start the web UI:
 
 ```
 cd web
@@ -124,8 +127,8 @@ npm install
 npm run dev
 ```
 
-4. Open **http://127.0.0.1:5173** in Chrome. `npm run dev` starts the backend for you.
-5. Try: type `play Kesariya on YouTube`. The first time, Kira opens its own Chrome window:
+5. Open **http://127.0.0.1:5173** in Chrome. `npm run dev` starts the backend for you.
+6. Try: type `play Kesariya on YouTube`. The first time, Kira opens its own Chrome window:
    **sign in to Google/YouTube in that window once**. The login is remembered.
 
 Other ways to start it (from the project folder, with the venv active):
@@ -198,10 +201,11 @@ Keep `127.0.0.1:` in the port mapping so the page stays private to your computer
 | `CUSTOM_BASE_URL`, `CUSTOM_API_KEY`, `CUSTOM_MODEL` | Any OpenAI-compatible server. Use `PROVIDER_ORDER=custom`. |
 | `STT` | `groq` (cloud) or `local` (faster-whisper on your PC). Without a Groq key it falls back to local. |
 | `GROQ_STT_MODEL` | Cloud speech model. `whisper-large-v3` is slower but better for Telugu. |
-| `STT_LANGUAGE` | `te` Telugu (default), `en` English only, empty = auto-detect. |
-| `STT_PROMPT` | Hint words that keep app names like YouTube and Gmail in English letters. |
+| `STT_LANGUAGE` | Empty (default) = auto-detect; use `te` for Telugu-only or `en` for English-only speech. |
+| `STT_PROMPT` | Hint words for Kira, common commands, and app names to improve transcription. |
 | `LOCAL_WHISPER_SIZE` | `base`, `small` (default) or `medium` for local speech recognition. |
 | `SPEAK_REPLIES` | `true` (default) or `false`. `false` turns Kira's spoken replies off in the terminal and the web UI; replies still appear as text. |
+| `HF_TOKEN` | Hugging Face access token required by the Edge-TTS Space for Neerja English and Shruti Telugu speech. Create one at https://huggingface.co/settings/tokens, add it to `.env`, and never commit it. |
 | `CHROME_PROFILE_DIR` | Folder for the Chrome profile Kira controls (default in `.env.example`: `kira_chrome_profile`). |
 | `CHROME_PATH` | Only if Kira cannot find Chrome by itself. |
 
@@ -248,6 +252,7 @@ python -m pytest tests
 | Chrome opens but Kira cannot control it, or "Chrome did not start" | Chrome 136+ ignores the debugging port on its normal profile. Make sure `.env` has `CHROME_PROFILE_DIR=kira_chrome_profile`, close the Chrome window Kira opened, and try again. To check, open http://127.0.0.1:9222/json/version while Kira's Chrome is open: it should show text. |
 | "Chrome not found. Set CHROME_PATH in .env" | Install Google Chrome, or set `CHROME_PATH` to `chrome.exe`. In Docker this message is replaced by links. |
 | "No Telugu voice found" in the page | Install a Telugu voice: Windows Settings > Time & language > Speech. Replies still show as text. |
+| Voice sounds robotic or is not female | Kira prefers a matching installed female voice, but voice quality and available voices depend on Windows/browser. Install a natural female voice under Windows Settings > Time & language > Speech, then restart Chrome/Kira. |
 | No sound from replies | Check the speaker button at the top right is not muted, and that `SPEAK_REPLIES` is not `false`. Click anywhere on the page once; Chrome only speaks after you interact with it. |
 | Microphone does not work | Allow microphone access for Chrome and Windows. Docker cannot use your microphone. |
 | "Sorry, I couldn't reach any AI provider" | Check the API keys in `.env`, then restart. After editing `.env` in Docker, run `docker compose up -d --force-recreate`. |

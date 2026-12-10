@@ -17,13 +17,36 @@ const stateLabel: Record<AssistantState, string> = {
   error: "Something went wrong",
 };
 
+const femaleVoiceHints = [
+  "female", "zira", "aria", "jenny", "samantha", "susan", "heera", "shruti",
+  "swara", "lekha", "vani", "neelam", "hazel", "eva", "siri", "ava", "kendra",
+  "laura", "tessa", "karen", "moira", "sonia", "priya",
+];
+const naturalVoiceHints = ["neural", "natural", "online", "premium"];
+let activeAudio: HTMLAudioElement | null = null;
+let activeAudioUrl: string | null = null;
+let activeSpeechRequest: AbortController | null = null;
+
+function isLikelyFemaleVoice(voice: SpeechSynthesisVoice): boolean {
+  const name = voice.name.toLowerCase();
+  return femaleVoiceHints.some((hint) => name.includes(hint));
+}
+
 function pickVoice(lang: string): SpeechSynthesisVoice | undefined {
   const norm = (value: string) => value.replace("_", "-").toLowerCase();
   const voices = window.speechSynthesis.getVoices();
-  return (
-    voices.find((voice) => norm(voice.lang) === norm(lang)) ??
-    voices.find((voice) => norm(voice.lang).startsWith(norm(lang).slice(0, 2)))
-  );
+  const exact = voices.filter((voice) => norm(voice.lang) === norm(lang));
+  const candidates = exact.length
+    ? exact
+    : voices.filter((voice) => norm(voice.lang).startsWith(norm(lang).slice(0, 2)));
+  return candidates.sort((left, right) => {
+    const score = (voice: SpeechSynthesisVoice) => {
+      const name = voice.name.toLowerCase();
+      return (isLikelyFemaleVoice(voice) ? 100 : 0) +
+        naturalVoiceHints.filter((hint) => name.includes(hint)).length * 10;
+    };
+    return score(right) - score(left);
+  })[0];
 }
 
 // Turns web addresses in a message into short clickable links that open in a new tab.
@@ -44,22 +67,81 @@ function renderText(text: string) {
   });
 }
 
-// Speaks a reply with a Telugu voice for Telugu text and an English voice otherwise.
-function speak(rawText: string, onHint: (message: string) => void) {
+function stopSpeechPlayback() {
+  activeSpeechRequest?.abort();
+  activeSpeechRequest = null;
+  activeAudio?.pause();
+  activeAudio = null;
+  if (activeAudioUrl) URL.revokeObjectURL(activeAudioUrl);
+  activeAudioUrl = null;
+}
+
+async function speak(rawText: string, onHint: (message: string) => void) {
   const text = rawText.replace(/https?:\/\/\S+/g, "").trim(); // never read a web address aloud
-  if (!text || !("speechSynthesis" in window)) return;
-  const lang = /[\u0C00-\u0C7F]/.test(text) ? "te-IN" : "en-IN";
-  const voice = pickVoice(lang);
-  if (!voice && lang === "te-IN") {
-    onHint("No Telugu voice found. Add Telugu in Windows Settings > Time & language > Speech.");
-    return;
+  if (!text) return;
+  const isTelugu = /[\u0C00-\u0C7F]/.test(text);
+  const language = isTelugu ? "Telugu" : "English";
+  const locale = isTelugu ? "te-IN" : "en-IN";
+  stopSpeechPlayback();
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  const controller = new AbortController();
+  activeSpeechRequest = controller;
+  onHint(`Generating Edge-TTS ${language} voice...`);
+  try {
+    const response = await fetch("/api/speech/synthesize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      let reason = "Edge-TTS speech request failed.";
+      try {
+        const payload: { detail?: unknown } = await response.json();
+        if (typeof payload.detail === "string") reason = payload.detail;
+      } catch {
+        // Keep the generic reason if the server response is not JSON.
+      }
+      throw new Error(reason);
+    }
+    const audioUrl = URL.createObjectURL(await response.blob());
+    if (activeSpeechRequest !== controller) {
+      URL.revokeObjectURL(audioUrl);
+      return;
+    }
+    activeAudioUrl = audioUrl;
+    const audio = new Audio(audioUrl);
+    activeAudio = audio;
+    audio.onended = () => {
+      if (activeAudioUrl === audioUrl) stopSpeechPlayback();
+    };
+    audio.onerror = () => {
+      if (activeAudioUrl === audioUrl) {
+        stopSpeechPlayback();
+        onHint(`Edge-TTS ${language} audio could not play.`);
+      }
+    };
+    onHint("");
+    await audio.play();
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      const reason = (error instanceof Error ? error.message : "Speech generation failed").slice(0, 180);
+      const fallbackVoice = "speechSynthesis" in window ? pickVoice(locale) : undefined;
+      if (fallbackVoice && "speechSynthesis" in window) {
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = locale;
+        utterance.voice = fallbackVoice;
+        utterance.rate = 0.96;
+        utterance.pitch = 1.05;
+        window.speechSynthesis.speak(utterance);
+        onHint(`Edge-TTS ${language} voice unavailable (${reason}); using the installed voice.`);
+      } else {
+        onHint(`Edge-TTS ${language} voice unavailable (${reason}).`);
+      }
+    }
+  } finally {
+    if (activeSpeechRequest === controller) activeSpeechRequest = null;
   }
-  onHint("");
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = lang;
-  if (voice) utterance.voice = voice;
-  window.speechSynthesis.cancel();
-  window.speechSynthesis.speak(utterance);
 }
 
 export default function App() {
@@ -116,7 +198,7 @@ export default function App() {
       if (payload.event === "response.final") {
         setTurns((old) => [...old, { id: crypto.randomUUID(), role: "assistant", text: data.text, createdAt: new Date().toISOString() }]);
       }
-      if (payload.event === "speech.say") speak(data.text ?? "", setVoiceHint);
+      if (payload.event === "speech.say") void speak(data.text ?? "", setVoiceHint);
       if (payload.event === "confirmation.requested") setConfirmation({ id: data.id, question: data.question });
       if (payload.event === "folder.changed") {
         setFolderScope({ name: data.name ?? null, path: data.path ?? null });
@@ -219,7 +301,10 @@ export default function App() {
     const next = !voiceOn;
     setVoiceOn(next);
     setVoiceHint("");
-    if (!next && "speechSynthesis" in window) window.speechSynthesis.cancel();
+    if (!next) {
+      stopSpeechPlayback();
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    }
     try {
       await fetch("/api/speech", {
         method: "POST",
@@ -311,63 +396,53 @@ export default function App() {
       <section className="conversation" aria-label="Conversation">
         {turns.length === 0 && (
           <div className="empty">
-            <section className="welcome-card">
-              <div className="welcome-copy">
-                <span className="eyebrow"><span /> YOUR PERSONAL ASSISTANT</span>
-                <h1>A little help<br />goes a long way.</h1>
-                <p>Hi, I’m Kira. Ask me a question, find a file, or tell me what you need to get done.</p>
-                <div className="welcome-note"><span className="sparkle">✦</span> Here whenever you need me</div>
-              </div>
-              <div className="assistant-art" aria-hidden="true">
-                <div className="art-glow" />
-                <div className="art-orbit orbit-one" />
-                <div className="art-orbit orbit-two" />
-                <div className="art-spark spark-one">✦</div>
-                <div className="art-spark spark-two">✧</div>
-                <svg className="robot-illustration" viewBox="0 0 360 280">
+            <div className="assistant-art">
+              <svg className="pearl-orb" viewBox="0 0 280 280" role="img" aria-label="Kira's iridescent assistant orb">
                   <defs>
-                    <linearGradient id="laptop" x1="0" x2="1" y1="0" y2="1"><stop stopColor="#8295ff" /><stop offset="1" stopColor="#5869d8" /></linearGradient>
-                    <linearGradient id="robot" x1="0" x2="1" y1="0" y2="1"><stop stopColor="#fff" /><stop offset="1" stopColor="#dce4ff" /></linearGradient>
-                    <linearGradient id="screen" x1="0" x2="1"><stop stopColor="#263b93" /><stop offset="1" stopColor="#384da7" /></linearGradient>
-                    <filter id="soft-shadow" x="-30%" y="-30%" width="160%" height="180%"><feGaussianBlur stdDeviation="9" /></filter>
+                    <radialGradient id="pearl-base" cx="47%" cy="37%" r="67%">
+                      <stop offset="0" stopColor="#fff" />
+                      <stop offset=".48" stopColor="#fbfcfc" />
+                      <stop offset=".76" stopColor="#e9f1f2" />
+                      <stop offset=".91" stopColor="#d8e9eb" />
+                      <stop offset="1" stopColor="#f4eaf3" />
+                    </radialGradient>
+                    <linearGradient id="pearl-ribbon" x1="0" y1="0" x2="1" y2="1">
+                      <stop stopColor="#f5c5e1" />
+                      <stop offset=".35" stopColor="#b5ecf2" />
+                      <stop offset=".7" stopColor="#fff" />
+                      <stop offset="1" stopColor="#c8d6ff" />
+                    </linearGradient>
+                    <linearGradient id="pearl-edge" x1="0" y1="0" x2="1" y2="1">
+                      <stop stopColor="#fff" />
+                      <stop offset=".28" stopColor="#d4f1f4" />
+                      <stop offset=".62" stopColor="#f3d9ec" />
+                      <stop offset="1" stopColor="#c9dbf3" />
+                    </linearGradient>
+                    <radialGradient id="pearl-shine" cx="35%" cy="20%" r="75%">
+                      <stop stopColor="#fff" stopOpacity=".98" />
+                      <stop offset=".55" stopColor="#fff" stopOpacity=".4" />
+                      <stop offset="1" stopColor="#fff" stopOpacity="0" />
+                    </radialGradient>
+                    <filter id="pearl-blur"><feGaussianBlur stdDeviation="5" /></filter>
+                    <clipPath id="pearl-clip">
+                      <path d="M143 23c18 1 30 14 43 25 15 13 27 28 32 47 5 18 2 34 8 52 6 18 2 32-10 48-12 17-28 25-47 34-18 9-35 15-54 9-20-6-38-16-52-31-15-16-25-35-27-56-2-20 1-41 10-59 9-19 25-34 44-46 17-11 34-24 53-23Z" />
+                    </clipPath>
                   </defs>
-                  <ellipse cx="183" cy="238" rx="125" ry="15" fill="#192c80" opacity=".22" filter="url(#soft-shadow)" />
-                  <path d="M68 207h231l17 18H48l20-18Z" fill="url(#laptop)" />
-                  <path d="M79 210h207l8 9H69l10-9Z" fill="#cbd5ff" opacity=".78" />
-                  <path d="M48 225h268l-19 9H65l-17-9Z" fill="#3449a6" />
-                  <path d="M134 210h98l-8 7h-82l-8-7Z" fill="#6579df" />
-                  <rect x="95" y="146" width="177" height="62" rx="8" fill="#5269d2" opacity=".34" />
-                  <rect x="105" y="154" width="156" height="49" rx="5" fill="url(#screen)" opacity=".8" />
-                  <path d="M117 166h43m-43 8h71m-71 8h53" stroke="#90a5ff" strokeWidth="3" strokeLinecap="round" opacity=".8" />
-                  <circle cx="239" cy="167" r="9" fill="#a5f2ee" opacity=".85" />
-                  <path d="M168 151c-13 9-22 26-23 42l-16 13c-5 4-12-1-10-7l10-36c5-18 17-28 34-33Z" fill="url(#robot)" />
-                  <path d="M185 151c16 8 24 21 29 38l28-22c5-4 12 0 10 6l-12 30c-3 7-10 11-18 10l-39-5c-17-2-29-14-31-30l-3-15 17-18Z" fill="url(#robot)" />
-                  <rect x="144" y="72" width="107" height="87" rx="37" fill="url(#robot)" />
-                  <rect x="152" y="80" width="91" height="69" rx="30" fill="#30469d" />
-                  <circle cx="179" cy="111" r="5" fill="#b9f4f1" />
-                  <circle cx="216" cy="111" r="5" fill="#b9f4f1" />
-                  <path d="M181 127c7 9 24 9 32 0" fill="none" stroke="#b9f4f1" strokeWidth="3.5" strokeLinecap="round" />
-                  <path d="M142 102h-9a9 9 0 0 0 0 18h10m110-18h9a9 9 0 0 1 0 18h-10" fill="none" stroke="#e8edff" strokeWidth="8" strokeLinecap="round" />
-                  <circle cx="207" cy="84" r="3" fill="#96a9ff" />
+                  <ellipse className="orb-shadow" cx="141" cy="245" rx="67" ry="12" />
+                  <path className="orb-body" d="M143 23c18 1 30 14 43 25 15 13 27 28 32 47 5 18 2 34 8 52 6 18 2 32-10 48-12 17-28 25-47 34-18 9-35 15-54 9-20-6-38-16-52-31-15-16-25-35-27-56-2-20 1-41 10-59 9-19 25-34 44-46 17-11 34-24 53-23Z" />
+                  <g clipPath="url(#pearl-clip)">
+                    <ellipse cx="117" cy="76" rx="79" ry="52" fill="url(#pearl-shine)" filter="url(#pearl-blur)" />
+                    <path d="M54 84c15-30 30-45 54-59 7-4 16 1 13 9-8 22-24 35-33 56-10 23-10 53-22 74-5 10-17 9-20-2-7-25-4-55 8-78Z" fill="url(#pearl-ribbon)" opacity=".72" />
+                    <path d="M94 30c-16 21-26 41-29 66-4 28 4 57 21 78 7 9 2 21-10 19-16-3-28-19-34-33-12-30-10-65 5-94 10-19 27-35 47-44Z" fill="#fff" opacity=".53" />
+                    <path d="M128 19c-10 27-12 51-6 78 6 27 23 50 26 78 1 12-10 20-20 12-22-17-38-40-44-67-9-40 4-81 34-108 5-5 13 1 10 7Z" fill="url(#pearl-edge)" opacity=".8" />
+                    <path d="M170 27c-13 21-18 43-16 67 2 25 12 47 8 72-2 12-13 15-21 6-16-19-25-42-25-66 0-35 15-68 42-91 6-5 16 5 12 12Z" fill="#fff" opacity=".54" />
+                    <path d="M203 54c-15 18-22 37-23 61-1 22 6 44 2 66-2 11-12 14-20 7-15-15-23-37-23-59 0-31 13-59 37-80 10-9 36-8 27 5Z" fill="url(#pearl-ribbon)" opacity=".5" />
+                    <path d="M217 85c-14 16-21 34-20 55 1 21 10 39 5 58-2 9-12 11-18 4-13-14-19-34-18-53 1-29 14-55 36-72 8-6 22 0 15 8Z" fill="#fff" opacity=".66" />
+                    <path d="M54 87c13-23 31-42 53-57M75 203c-18-17-29-39-33-63m78 96c20-17 28-39 29-62M188 201c14-13 23-29 29-47" fill="none" stroke="url(#pearl-edge)" strokeWidth="3" strokeLinecap="round" opacity=".85" />
+                  </g>
+                  <path className="orb-outline" d="M143 23c18 1 30 14 43 25 15 13 27 28 32 47 5 18 2 34 8 52 6 18 2 32-10 48-12 17-28 25-47 34-18 9-35 15-54 9-20-6-38-16-52-31-15-16-25-35-27-56-2-20 1-41 10-59 9-19 25-34 44-46 17-11 34-24 53-23Z" />
+                  <ellipse cx="112" cy="71" rx="50" ry="27" fill="url(#pearl-shine)" opacity=".8" />
                 </svg>
-                <div className="art-tag"><span className="tag-spark">✦</span> Ready to help</div>
-              </div>
-            </section>
-            <div className="suggestions">
-              <div className="suggestions-heading"><span>TRY ASKING</span><span className="suggestion-line" /></div>
-              <div className="suggestion-grid">
-                {[
-                  ["⌕", "Find a document", "Search files on my computer"],
-                  ["✧", "Help me plan", "Break down a task into steps"],
-                  ["↗", "Look something up", "Get a quick answer online"],
-                ].map(([icon, title, prompt]) => (
-                  <button className="suggestion-card" key={title} onClick={() => setText(prompt)}>
-                    <span className="suggestion-icon">{icon}</span>
-                    <span className="suggestion-text"><strong>{title}</strong><small>{prompt}</small></span>
-                    <span className="suggestion-arrow">↗</span>
-                  </button>
-                ))}
-              </div>
             </div>
           </div>
         )}
