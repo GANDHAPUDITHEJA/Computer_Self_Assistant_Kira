@@ -96,9 +96,13 @@ SYSTEM = (
     "speech transcript may contain mistakes. Understand all of them. "
     "Reply in one short, simple sentence in the same language the user used. "
     "Use the tools whenever the user asks you to do something on the computer. "
-    "To email someone, call compose_email with a short subject and a complete, "
-    "polite body; it only opens a Gmail draft and the user presses Send, so never "
-    "say an email was sent. Never invent tool results. "
+    "When the user asks to email someone, use compose_email. Write a complete, "
+    "polite email based on the user's request, preserving their details and not "
+    "inventing facts. Use the recipient's contact name as given so the tool can "
+    "resolve it from contacts.json. If the recipient or what to say is unclear, "
+    "ask a brief question instead of guessing. The tool opens a Gmail draft for "
+    "the user to review and send; never claim an email was sent. Never invent "
+    "tool results. "
     "Never ask for, say, or repeat any password."
 )
 history: list[dict[str, str]] = []

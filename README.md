@@ -2,8 +2,8 @@
 
 Kira lets you control your laptop by talking or typing, in **English, Telugu, or a mix of both
 (Tenglish)**. Say "play Kesariya on YouTube", "ఈ రోజు పెట్రోల్ రేటు సెర్చ్ చెయ్యి" or "email Rahul that
-I will be late", and Kira does it: it opens Chrome, plays the song, searches Google, or opens a
-Gmail draft for you to send.
+I will be late", and Kira does it: it opens Chrome, plays the song, searches Google, or writes a
+polite Gmail draft using your details for a saved contact to review and send.
 
 It runs on your own computer. The language models and speech recognition can be free
 (Groq / OpenRouter free tiers, or fully local with Ollama and Whisper).

@@ -1915,7 +1915,7 @@ TOOLS = [
     _tool("type_password", "Type a saved password using its label.", {"label": {"type": "string"}}, ["label"]),
     _tool("whatsapp_search_contact", "Open WhatsApp Web and search for a contact or chat.", {"contact": {"type": "string"}}, ["contact"]),
     _tool("whatsapp_send_message", "Search for a WhatsApp contact and send a message after confirmation.", {"contact": {"type": "string"}, "message": {"type": "string"}}, ["contact", "message"]),
-    _tool("compose_email", "Open a pre-filled Gmail draft for the user to review and send. 'to' is an email address or a saved contact name.", {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, ["to", "subject", "body"]),
+    _tool("compose_email", "Create a complete, polite email from the user's request without inventing facts, resolve 'to' as an email address or saved contact name in contacts.json, and open a Gmail draft for the user to review and send.", {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, ["to", "subject", "body"]),
 ]
 
 
