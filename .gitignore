@@ -30,8 +30,10 @@ kira_chrome_profile/
 # Local Azure and editor state
 .azure/
 .vscode/
+ome
 
 # Logs and OS files
+
 *.log
 .DS_Store
 Thumbs.db

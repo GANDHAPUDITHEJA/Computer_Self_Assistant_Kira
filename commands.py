@@ -1,9 +1,9 @@
 """Pure helpers that need no heavy dependencies, so they are easy to test.
 
 * normalize_command(): turns common spoken Telugu / Tenglish commands into the
-  English command forms that assistant_fast.assistant_turn() already routes
-  directly. Anything it does not recognise is returned unchanged and is handled
-  by the LLM, which is told to understand Telugu.
+  English command forms used by assistant_fast's optional legacy shortcut
+  router. The default model-first path sends the complete original request to
+  the LLM, which is instructed to understand Telugu.
 * wants_local_search(): decides whether "search X" means a file search on this
   laptop or a Google search.
 

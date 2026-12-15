@@ -23,9 +23,6 @@ const femaleVoiceHints = [
   "laura", "tessa", "karen", "moira", "sonia", "priya",
 ];
 const naturalVoiceHints = ["neural", "natural", "online", "premium"];
-let activeAudio: HTMLAudioElement | null = null;
-let activeAudioUrl: string | null = null;
-let activeSpeechRequest: AbortController | null = null;
 
 function isLikelyFemaleVoice(voice: SpeechSynthesisVoice): boolean {
   const name = voice.name.toLowerCase();
@@ -34,7 +31,7 @@ function isLikelyFemaleVoice(voice: SpeechSynthesisVoice): boolean {
 
 function pickVoice(lang: string): SpeechSynthesisVoice | undefined {
   const norm = (value: string) => value.replace("_", "-").toLowerCase();
-  const voices = window.speechSynthesis.getVoices();
+  const voices = window.speechSynthesis.getVoices().filter((voice) => voice.localService);
   const exact = voices.filter((voice) => norm(voice.lang) === norm(lang));
   const candidates = exact.length
     ? exact
@@ -68,80 +65,34 @@ function renderText(text: string) {
 }
 
 function stopSpeechPlayback() {
-  activeSpeechRequest?.abort();
-  activeSpeechRequest = null;
-  activeAudio?.pause();
-  activeAudio = null;
-  if (activeAudioUrl) URL.revokeObjectURL(activeAudioUrl);
-  activeAudioUrl = null;
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 }
 
-async function speak(rawText: string, onHint: (message: string) => void) {
+function speak(rawText: string, onHint: (message: string) => void) {
   const text = rawText.replace(/https?:\/\/\S+/g, "").trim(); // never read a web address aloud
   if (!text) return;
   const isTelugu = /[\u0C00-\u0C7F]/.test(text);
   const language = isTelugu ? "Telugu" : "English";
   const locale = isTelugu ? "te-IN" : "en-IN";
   stopSpeechPlayback();
-  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-  const controller = new AbortController();
-  activeSpeechRequest = controller;
-  onHint(`Generating Edge-TTS ${language} voice...`);
-  try {
-    const response = await fetch("/api/speech/synthesize", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      let reason = "Edge-TTS speech request failed.";
-      try {
-        const payload: { detail?: unknown } = await response.json();
-        if (typeof payload.detail === "string") reason = payload.detail;
-      } catch {
-        // Keep the generic reason if the server response is not JSON.
-      }
-      throw new Error(reason);
-    }
-    const audioUrl = URL.createObjectURL(await response.blob());
-    if (activeSpeechRequest !== controller) {
-      URL.revokeObjectURL(audioUrl);
-      return;
-    }
-    activeAudioUrl = audioUrl;
-    const audio = new Audio(audioUrl);
-    activeAudio = audio;
-    audio.onended = () => {
-      if (activeAudioUrl === audioUrl) stopSpeechPlayback();
-    };
-    audio.onerror = () => {
-      if (activeAudioUrl === audioUrl) {
-        stopSpeechPlayback();
-        onHint(`Edge-TTS ${language} audio could not play.`);
-      }
-    };
-    onHint("");
-    await audio.play();
-  } catch (error) {
-    if (!controller.signal.aborted) {
-      const reason = (error instanceof Error ? error.message : "Speech generation failed").slice(0, 180);
-      const fallbackVoice = "speechSynthesis" in window ? pickVoice(locale) : undefined;
-      if (fallbackVoice && "speechSynthesis" in window) {
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.lang = locale;
-        utterance.voice = fallbackVoice;
-        utterance.rate = 0.96;
-        utterance.pitch = 1.05;
-        window.speechSynthesis.speak(utterance);
-        onHint(`Edge-TTS ${language} voice unavailable (${reason}); using the installed voice.`);
-      } else {
-        onHint(`Edge-TTS ${language} voice unavailable (${reason}).`);
-      }
-    }
-  } finally {
-    if (activeSpeechRequest === controller) activeSpeechRequest = null;
+  if (!("speechSynthesis" in window)) {
+    onHint("Local speech synthesis is unavailable in this browser.");
+    return;
   }
+  const voice = pickVoice(locale);
+  if (!voice) {
+    onHint(`No installed local ${language} voice is available.`);
+    return;
+  }
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = locale;
+  utterance.voice = voice;
+  utterance.rate = 0.96;
+  utterance.pitch = 1.05;
+  utterance.onerror = () => onHint(`Local ${language} speech could not play.`);
+  utterance.onend = () => onHint("");
+  onHint("");
+  window.speechSynthesis.speak(utterance);
 }
 
 export default function App() {
@@ -303,7 +254,6 @@ export default function App() {
     setVoiceHint("");
     if (!next) {
       stopSpeechPlayback();
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
     }
     try {
       await fetch("/api/speech", {

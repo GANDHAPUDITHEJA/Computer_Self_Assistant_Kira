@@ -6,11 +6,13 @@ Run voice mode: python assistant_fast.py --voice
 """
 
 import argparse
+import base64
 import datetime
 import io
 import json
 import os
 import re
+import threading
 import time
 import wave
 from pathlib import Path
@@ -24,7 +26,7 @@ from openai import OpenAI
 load_dotenv()
 
 from commands import normalize_command, replies_spoken_by_default, wants_local_search  # noqa: E402
-from tools import TOOLS, configure_runtime, run_tool, shutdown_browser  # noqa: E402
+from tools import TOOLS, capture_screen_image, configure_runtime, run_tool, shutdown_browser  # noqa: E402
 
 # ---------------- configuration ----------------
 Provider = dict[str, str | None]
@@ -34,7 +36,7 @@ def _load_provider_config() -> tuple[list[str], dict[str, Provider]]:
     provider_order = [
         name.strip()
         for name in os.getenv(
-            "PROVIDER_ORDER", "groq,openrouter,ollama"
+            "PROVIDER_ORDER", "groq,gemini,openrouter,ollama"
         ).split(",")
         if name.strip()
     ]
@@ -43,6 +45,13 @@ def _load_provider_config() -> tuple[list[str], dict[str, Provider]]:
             "base_url": "https://api.groq.com/openai/v1",
             "key": os.getenv("GROQ_API_KEY"),
             "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            "screen_model": os.getenv("GROQ_SCREEN_MODEL"),
+        },
+        "gemini": {
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "key": os.getenv("GEMINI_API_KEY"),
+            "model": os.getenv("GEMINI_MODEL"),
+            "screen_model": os.getenv("GEMINI_SCREEN_MODEL"),
         },
         "openrouter": {
             "base_url": "https://openrouter.ai/api/v1",
@@ -53,18 +62,21 @@ def _load_provider_config() -> tuple[list[str], dict[str, Provider]]:
             "base_url": "http://localhost:11434/v1",
             "key": "ollama",
             "model": os.getenv("OLLAMA_MODEL", "qwen2.5:7b"),
+            "vision_model": os.getenv("OLLAMA_VISION_MODEL"),
+            "timeout": os.getenv("OLLAMA_TIMEOUT", "180"),
         },
         "custom": {
             "base_url": os.getenv("CUSTOM_BASE_URL"),
             "key": os.getenv("CUSTOM_API_KEY"),
             "model": os.getenv("CUSTOM_MODEL"),
+            "screen_model": os.getenv("CUSTOM_SCREEN_MODEL"),
         },
     }
     return provider_order, providers
 
 
 PROVIDER_ORDER, PROVIDERS = _load_provider_config()
-STT_MODE = os.getenv("STT", "groq")
+STT_MODE = os.getenv("STT", "local")
 GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 # "te" = Telugu, "en" = English only, "" = let Whisper auto-detect.
 STT_LANGUAGE = os.getenv("STT_LANGUAGE", "")
@@ -77,6 +89,18 @@ STT_PROMPT = os.getenv(
 LOCAL_WHISPER_SIZE = os.getenv("LOCAL_WHISPER_SIZE", "small")
 KEYRING_SERVICE = "voice_assistant"
 VOICE_MODE = False
+
+
+def _env_enabled(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def fast_ack_enabled() -> bool:
+    return _env_enabled("KIRA_FAST_ACK", default=True)
+
 
 # ---------------- output ----------------
 _FEMALE_VOICE_HINTS = (
@@ -116,15 +140,9 @@ _select_female_tts_voice(_tts)
 def speak(text: str) -> None:
     print(f"Assistant: {text}")
     if not replies_spoken_by_default():
-        return  # SPEAK_REPLIES=false: text only
-    from edge_tts_space import EdgeTTSUnavailable, play
-
-    try:
-        play(text)
-    except EdgeTTSUnavailable as error:
-        print(f"[{error}; using the installed system voice]")
-        _tts.say(text)
-        _tts.runAndWait()
+        return
+    _tts.say(text)
+    _tts.runAndWait()
 
 
 # ---------------- brain ----------------
@@ -136,13 +154,31 @@ SYSTEM = (
     "spoken replies concise and in the user's language. If a request is genuinely "
     "ambiguous, ask one brief question before acting. "
     "Use the tools whenever the user asks you to do something on the computer. "
-    "When the user asks to email someone, use compose_email. Write a complete, "
-    "polite email based on the user's request, preserving their details and not "
-    "inventing facts. Use the recipient's contact name as given so the tool can "
-    "resolve it from contacts.json. If the recipient or what to say is unclear, "
-    "ask a brief question instead of guessing. The tool opens a Gmail draft for "
-    "the user to review and send; never claim an email was sent. Never invent "
-    "tool results. "
+    "Interpret each complete user message and relevant conversation context "
+    "before taking action; never decide from a prefix, fragment, or isolated "
+    "keyword. Select tools only when their described action matches the full "
+    "intent. For multi-step tasks, use each tool's result to decide the next "
+    "step. If required information is missing or the request is ambiguous, ask "
+    "a brief question before acting. "
+    "For a new email request, use compose_email. Write a complete, polite email "
+    "from the full request, preserving the user's details without inventing facts. "
+    "Gmail Compose searches recipient names in Gmail; ask for an email address if "
+    "Gmail cannot find a unique contact. For revisions to the current Kira email, "
+    "use edit_email_draft so it changes the existing open compose window; never "
+    "open a new draft for edits. Never click Send: leave the draft open for the "
+    "user to review and send. For explicitly requested attachments, pass the exact "
+    "local path and ask if it is unclear. Never claim an email was sent. "
+    "Only claim to see the screen when a live screen image is included. If the "
+    "user asks for visual screen understanding without an image, explain that "
+    "local screen context must be enabled instead of guessing. "
+    "If a live screen image is included, use it as evidence about the visible UI "
+    "but do not infer hidden or unreadable details. For attaching a file to an "
+    "already-open email, search for it and use attach_file_to_email_draft; never "
+    "open the file or create another draft just to attach it. Never invent tool results. "
+    "When the user asks to click a visible control, use click_screen with coordinates "
+    "from the latest screenshot, not guessed coordinates. Click only the requested "
+    "target; never click Gmail's Send button. Take one screen action at a time and "
+    "inspect the updated screenshot before deciding what to do next. "
     "Never ask for, say, or repeat any password."
 )
 history: list[dict[str, str]] = []
@@ -154,34 +190,62 @@ def _client(name: str, config: Provider) -> OpenAI:
         _clients[name] = OpenAI(
             base_url=config["base_url"],
             api_key=config["key"],
-            timeout=20,
+            timeout=float(config.get("timeout", "20")),
             max_retries=0,
         )
     return _clients[name]
 
 
-def chat(messages: list[dict[str, str]]):
+def chat(
+    messages: list[dict[str, Any]],
+    local_vision: bool = False,
+    local_only: bool = False,
+    include_tools: bool = True,
+    provider_override: str | None = None,
+):
     last_error = None
-    for name in PROVIDER_ORDER:
+    if provider_override:
+        provider_order = [provider_override]
+    else:
+        provider_order = ["ollama"] if local_vision or local_only else PROVIDER_ORDER
+    for provider_index, name in enumerate(provider_order):
         config = PROVIDERS.get(name)
+        model = (
+            config.get("vision_model")
+            if config and local_vision
+            else config.get("screen_model")
+            if config and provider_override
+            else config.get("model")
+            if config
+            else None
+        )
         if (
             not config
             or not config["key"]
             or not config["base_url"]
-            or not config["model"]
+            or not model
         ):
             continue
         try:
-            response = _client(name, config).chat.completions.create(
-                model=config["model"],
-                messages=messages,
-                tools=TOOLS,
-                tool_choice="auto",
-                temperature=0,
-            )
+            request = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0,
+            }
+            if include_tools:
+                request["tools"] = TOOLS
+                request["tool_choice"] = "auto"
+            if local_vision:
+                request["max_tokens"] = 512
+            response = _client(name, config).chat.completions.create(**request)
             return response.choices[0].message, name
         except Exception as error:
-            print(f"[{name} failed: {str(error)[:120]}] trying next provider...")
+            status = (
+                "trying next provider..."
+                if provider_index + 1 < len(provider_order)
+                else "no fallback configured."
+            )
+            print(f"[{name} failed: {str(error)[:120]}] {status}")
             last_error = error
     raise last_error or RuntimeError(
         "No provider configured. Add a key to .env (see .env.example)."
@@ -204,6 +268,53 @@ def _deliver_reply(reply: str, speak_callback=None) -> None:
         speak(reply)
 
 
+def _screen_image_content(
+    text: str,
+    screen_capture: tuple[bytes, int, int, int, int],
+) -> list[dict[str, Any]]:
+    image, screen_width, screen_height, image_width, image_height = screen_capture
+    coordinate_hint = (
+        f"{text}\nThe attached screenshot is {image_width}x{image_height} pixels; "
+        f"the physical display is {screen_width}x{screen_height}. For click_screen, "
+        "give x/y in screenshot-image pixels."
+    )
+    encoded = base64.b64encode(image).decode("ascii")
+    return [
+        {"type": "text", "text": coordinate_hint},
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+        },
+    ]
+
+
+def _observe_screen(request: str) -> str:
+    screen_capture = capture_screen_image()
+    message, _ = chat(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "Describe only visible facts from the screenshot relevant to "
+                    "the user's request. If a click is requested, identify the "
+                    "target's center coordinates in screenshot-image pixels. "
+                    "Do not perform actions or invent obscured text."
+                ),
+            },
+            {
+                "role": "user",
+                "content": _screen_image_content(request, screen_capture),
+            },
+        ],
+        local_vision=True,
+        include_tools=False,
+    )
+    observation = (message.content or "").strip()
+    if not observation:
+        raise RuntimeError("The local vision model returned no screen description.")
+    return observation
+
+
 def _generate_written_content(request: str) -> str:
     messages = [
         {
@@ -220,7 +331,18 @@ def _generate_written_content(request: str) -> str:
     return (message.content or "").strip()
 
 
-def assistant_turn(
+def _is_email_composition_request(text: str) -> bool:
+    return bool(
+        re.search(r"\b(?:e-?mail)\b", text, re.IGNORECASE)
+        and re.match(
+            r"^(?:please\s+)?(?:write|create|draft|generate|compose|send|e-?mail)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _assistant_turn_legacy(
     user_text: str,
     speak_callback=None,
     event_callback=None,
@@ -290,7 +412,8 @@ def assistant_turn(
         text,
         flags=re.IGNORECASE,
     )
-    if generated_write:
+    email_composition = _is_email_composition_request(text)
+    if generated_write and not email_composition:
         request = generated_write.group(1).strip()
         needs_generation = bool(re.search(
             r"\b(?:program|code|hello world|java|python|c\+\+|c#|javascript|"
@@ -323,7 +446,11 @@ def assistant_turn(
         text,
         flags=re.IGNORECASE,
     )
-    if type_text and not re.search(r"\b(?:whatsapp|message)\b", text, re.IGNORECASE):
+    if (
+        type_text
+        and not email_composition
+        and not re.search(r"\b(?:whatsapp|message)\b", text, re.IGNORECASE)
+    ):
         typed_text = type_text.group(1).strip()
         result = _run_direct_tool(
             "type_text",
@@ -1030,8 +1157,241 @@ def assistant_turn(
     return reply
 
 
+MAX_TOOL_ROUNDS = 5
+
+
+def assistant_turn(
+    user_text: str,
+    speak_callback=None,
+    event_callback=None,
+) -> str:
+    """Use the LLM to interpret the full request before invoking any tools."""
+    started = time.time()
+    text = user_text.strip()
+    if not text:
+        return "Please tell me what you would like me to do."
+
+    if os.getenv("KIRA_LEGACY_DIRECT_ROUTER", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return _assistant_turn_legacy(text, speak_callback, event_callback)
+
+    screen_context = _env_enabled("KIRA_SCREEN_CONTEXT")
+    cloud_screen_context = _env_enabled("KIRA_CLOUD_SCREEN_CONTEXT")
+    if cloud_screen_context and not screen_context:
+        reply = (
+            "Cloud screen sharing also requires KIRA_SCREEN_CONTEXT=true. "
+            "Screenshots are sent only when both settings are enabled."
+        )
+        _deliver_reply(reply, speak_callback)
+        return reply
+
+    screen_provider = os.getenv("KIRA_SCREEN_CLOUD_PROVIDER", "groq").strip().lower()
+    if cloud_screen_context:
+        provider_config = PROVIDERS.get(screen_provider)
+        if screen_provider not in {"groq", "gemini"}:
+            reply = "KIRA_SCREEN_CLOUD_PROVIDER must be set to groq or gemini."
+            _deliver_reply(reply, speak_callback)
+            return reply
+        if (
+            not provider_config
+            or not provider_config.get("key")
+            or not provider_config.get("base_url")
+            or not provider_config.get("screen_model")
+        ):
+            reply = (
+                f"Cloud screen sharing is enabled for {screen_provider}, but its API key "
+                f"or screen-capable tool-calling model is not configured."
+            )
+            _deliver_reply(reply, speak_callback)
+            return reply
+    elif screen_context and not PROVIDERS["ollama"].get("vision_model"):
+        reply = (
+            "Live screen vision is enabled but no local vision model is configured. "
+            "Set OLLAMA_VISION_MODEL to an installed Ollama vision model."
+        )
+        _deliver_reply(reply, speak_callback)
+        return reply
+
+    history.append({"role": "user", "content": text})
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM},
+        *history[-10:],
+    ]
+    if screen_context:
+        try:
+            if cloud_screen_context:
+                screen_capture = capture_screen_image()
+                messages[-1] = {
+                    "role": "user",
+                    "content": _screen_image_content(text, screen_capture),
+                }
+            else:
+                screen_observation = _observe_screen(text)
+        except Exception as error:
+            reply = f"I couldn't capture the current screen: {error}"
+            history.append({"role": "assistant", "content": reply})
+            _deliver_reply(reply, speak_callback)
+            return reply
+        if not cloud_screen_context:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"Local vision observation of the current screen: {screen_observation}",
+                }
+            )
+    provider = "unknown"
+
+    for round_index in range(MAX_TOOL_ROUNDS + 1):
+        if cloud_screen_context:
+            message, provider = chat(messages, provider_override=screen_provider)
+        else:
+            message, provider = chat(messages, local_only=screen_context)
+        tool_calls = message.tool_calls or []
+        if not tool_calls:
+            reply = message.content or "Sorry, I didn't get that."
+            history.append({"role": "assistant", "content": reply})
+            print(f"[{provider}, {time.time() - started:.1f}s]")
+            _deliver_reply(reply, speak_callback)
+            return reply
+        if screen_context and len(tool_calls) > 1:
+            tool_calls = tool_calls[:1]
+
+        if round_index == MAX_TOOL_ROUNDS:
+            reply = (
+                "I couldn't finish the request because it requires more than "
+                f"{MAX_TOOL_ROUNDS} tool steps. Please break it into smaller tasks."
+            )
+            history.append({"role": "assistant", "content": reply})
+            print(f"[tool limit, {time.time() - started:.1f}s]")
+            _deliver_reply(reply, speak_callback)
+            return reply
+
+        assistant_tool_message = {
+            "role": "assistant",
+            "content": message.content,
+            "tool_calls": [],
+        }
+        for call in tool_calls:
+            assistant_tool_message["tool_calls"].append(
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments or "{}",
+                    },
+                }
+            )
+        messages.append(assistant_tool_message)
+
+        for call in tool_calls:
+            if event_callback:
+                event_callback("tool.started", {"name": call.function.name})
+            try:
+                arguments = json.loads(call.function.arguments or "{}")
+                if not isinstance(arguments, dict):
+                    raise ValueError("tool arguments must be a JSON object")
+            except (json.JSONDecodeError, ValueError) as error:
+                result = f"Tool arguments were invalid; the action was not run: {error}"
+            else:
+                result = run_tool(call.function.name, arguments)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": result,
+                }
+            )
+            if event_callback:
+                event_callback(
+                    "tool.completed",
+                    {"name": call.function.name, "result": result},
+                )
+            if screen_context and call.function.name in {
+                "click_screen",
+                "attach_file_to_email_draft",
+                "compose_email",
+                "edit_email_draft",
+                "open_app",
+                "open_file",
+                "open_folder",
+                "open_search_result",
+                "press_keys",
+                "type_text",
+            }:
+                if cloud_screen_context:
+                    try:
+                        updated_capture = capture_screen_image()
+                        updated_observation = _screen_image_content(
+                            f"User request: {text}\nCurrent screen after "
+                            f"{call.function.name}: {result}",
+                            updated_capture,
+                        )
+                    except Exception as error:
+                        updated_observation = (
+                            f"Could not inspect screen after action: {error}"
+                        )
+                else:
+                    try:
+                        updated_observation = _observe_screen(
+                            f"User request: {text}\nCurrent screen after "
+                            f"{call.function.name}: {result}"
+                        )
+                    except Exception as error:
+                        updated_observation = (
+                            f"Could not inspect screen after action: {error}"
+                        )
+                if cloud_screen_context:
+                    messages.append(
+                        {"role": "user", "content": updated_observation}
+                    )
+                else:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Updated local screen observation: "
+                                f"{updated_observation}"
+                            ),
+                        }
+                    )
+
+    raise RuntimeError("Tool loop ended unexpectedly.")
+
+
 # ---------------- speech-to-text ----------------
 _whisper = None
+_whisper_lock = threading.Lock()
+
+
+def uses_local_stt() -> bool:
+    return STT_MODE != "groq" or not os.getenv("GROQ_API_KEY")
+
+
+def _local_whisper_model():
+    global _whisper
+    if _whisper is None:
+        with _whisper_lock:
+            if _whisper is None:
+                from faster_whisper import WhisperModel
+
+                _whisper = WhisperModel(
+                    LOCAL_WHISPER_SIZE,
+                    device="cpu",
+                    compute_type="int8",
+                )
+    return _whisper
+
+
+def warm_up_local_speech() -> None:
+    try:
+        _local_whisper_model()
+    except Exception as error:
+        print(f"[local STT warm-up failed: {str(error)[:160]}]")
 
 
 def record_until_silence(
@@ -1077,20 +1437,18 @@ def _to_wav_bytes(audio, rate: int = 16000) -> bytes:
 
 
 def _transcribe_local(audio) -> str:
-    global _whisper
-    if _whisper is None:
-        from faster_whisper import WhisperModel
-
-        _whisper = WhisperModel(LOCAL_WHISPER_SIZE, device="cpu", compute_type="int8")
+    whisper = _local_whisper_model()
     options = {"language": STT_LANGUAGE} if STT_LANGUAGE else {}
     if STT_PROMPT:
         options["initial_prompt"] = STT_PROMPT
-    segments, _ = _whisper.transcribe(audio, vad_filter=True, **options)
+    segments, _ = whisper.transcribe(audio, vad_filter=True, **options)
     return " ".join(segment.text for segment in segments).strip()
 
 
 def transcribe(audio) -> str:
+    started = time.perf_counter()
     key = os.getenv("GROQ_API_KEY")
+    stt_provider = "local"
     if STT_MODE == "groq" and key:
         try:
             client = OpenAI(
@@ -1107,10 +1465,16 @@ def transcribe(audio) -> str:
                 file=("speech.wav", _to_wav_bytes(audio)),
                 **options,
             )
-            return response.text.strip()
+            text = response.text.strip()
+            stt_provider = "groq"
         except Exception as error:
             print(f"[cloud STT failed: {str(error)[:100]}] using local Whisper...")
-    return _transcribe_local(audio)
+            text = _transcribe_local(audio)
+            stt_provider = "local after Groq fallback"
+    else:
+        text = _transcribe_local(audio)
+    print(f"[STT {stt_provider}, {time.perf_counter() - started:.2f}s]")
+    return text
 
 
 # ---------------- application entry point ----------------
@@ -1205,6 +1569,8 @@ def _run_loop(voice_mode: bool) -> None:
             if text.lower().strip(".! ") in {"quit", "exit", "bye", "stop"}:
                 speak("Goodbye.")
                 return
+            if voice_mode and fast_ack_enabled():
+                speak("One moment.")
             assistant_turn(text)
         except KeyboardInterrupt:
             return
@@ -1228,6 +1594,12 @@ def main() -> None:
     ready = _configured_provider_names()
     print(f"Providers in use (in order): {', '.join(ready) or 'NONE'}")
     try:
+        if args.voice and uses_local_stt():
+            threading.Thread(
+                target=warm_up_local_speech,
+                name="local-stt-warmup",
+                daemon=True,
+            ).start()
         _run_loop(args.voice)
     finally:
         shutdown_browser()

@@ -3,6 +3,7 @@
 import datetime
 import difflib
 import functools
+import io
 import json
 import os
 import platform
@@ -28,6 +29,9 @@ _last_search_query = ""
 _last_explorer_query = ""
 _search_results_file = Path(tempfile.gettempdir()) / "kira_search_results.json"
 CONTACTS_FILE = Path(__file__).resolve().parent / "contacts.json"
+_active_email_draft: dict[str, Any] | None = None
+_last_screen_capture_size: tuple[int, int, int, int] | None = None
+_last_screen_capture_at = 0.0
 
 
 def _focus_notepad() -> bool:
@@ -1544,7 +1548,7 @@ def search_files(query: str) -> str:
     lines = []
     for index, item in enumerate(_search_results, start=1):
         kind = "folder" if item.is_dir() else "file"
-        lines.append(f"{index}. {item.name} ({kind})")
+        lines.append(f"{index}. {item.name} ({kind}) -> {item.resolve()}")
     return (
         f"Found {len(_search_results)} result(s) for \"{clean_query}\":\n"
         + "\n".join(lines)
@@ -1632,6 +1636,56 @@ def take_screenshot() -> str:
     path = folder / f"screenshot_{datetime.datetime.now():%Y%m%d_%H%M%S}.png"
     pyautogui.screenshot(str(path))
     return f"Screenshot saved in {folder.name}."
+
+
+def capture_screen_image() -> tuple[bytes, int, int, int, int]:
+    """Capture an in-memory screen image and remember its coordinate dimensions."""
+    global _last_screen_capture_size, _last_screen_capture_at
+    image = pyautogui.screenshot()
+    screen_width, screen_height = image.size
+    image.thumbnail((1440, 1440))
+    image_width, image_height = image.size
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=70)
+    _last_screen_capture_size = (
+        screen_width,
+        screen_height,
+        image_width,
+        image_height,
+    )
+    _last_screen_capture_at = time.time()
+    return buffer.getvalue(), *_last_screen_capture_size
+
+
+def click_screen(x: int, y: int, target: str) -> str:
+    """Click a point identified in the latest live screenshot."""
+    if os.getenv("KIRA_SCREEN_CONTEXT", "").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return "Screen-based clicking is disabled. Enable KIRA_SCREEN_CONTEXT first."
+    if _last_screen_capture_size is None or time.time() - _last_screen_capture_at > 90:
+        return "The screen image is missing or stale. Ask me to inspect the screen again."
+    if not target.strip():
+        return "I need the name of the screen target before clicking."
+
+    screen_width, screen_height, image_width, image_height = _last_screen_capture_size
+    if not (0 <= x < image_width and 0 <= y < image_height):
+        return (
+            f"Coordinates ({x}, {y}) are outside the latest screenshot "
+            f"({image_width}x{image_height}); nothing was clicked."
+        )
+    screen_x = round(x * screen_width / image_width)
+    screen_y = round(y * screen_height / image_height)
+    if not confirm(
+        f"Click {target} at screen coordinates ({screen_x}, {screen_y})?"
+    ):
+        return f"Okay, I didn't click {target}."
+    pyautogui.moveTo(screen_x, screen_y, duration=0.15)
+    pyautogui.click(screen_x, screen_y)
+    return f"Clicked {target}."
 
 
 def lock_screen() -> str:
@@ -1813,21 +1867,247 @@ def _open_url(url: str) -> None:
     _get_page().goto(url, wait_until="domcontentloaded", timeout=15000)
 
 
-def compose_email(to: str, subject: str, body: str) -> str:
-    """Open a pre-filled Gmail draft. The user always presses Send themselves."""
-    address = _resolve_recipient(to)
-    if not address:
-        return f"I don't have an email address for {to}. Add it to contacts.json or say the address."
-    if not confirm(f"Open a Gmail draft to {address} with subject '{subject}'? You will press Send yourself."):
-        return "Okay, I didn't open Gmail."
-    url = (
-        "https://mail.google.com/mail/?view=cm&fs=1"
-        f"&to={urllib.parse.quote(address)}"
-        f"&su={urllib.parse.quote(subject)}"
-        f"&body={urllib.parse.quote(body)}"
+def _gmail_compose_fields(page):
+    subject = page.locator('input[name="subjectbox"]').last
+    body = page.locator(
+        'div[aria-label="Message Body"][contenteditable="true"], '
+        'div[contenteditable="true"][g_editable="true"]'
+    ).last
+    return subject, body
+
+
+def _search_gmail_recipient(page, recipient: str) -> str:
+    """Search Gmail's recipient autocomplete and commit one matching contact."""
+    recipient_field = page.locator(
+        'input[aria-label*="To recipients"], input[name="to"], textarea[name="to"]'
+    ).last
+    recipient_field.wait_for(state="visible", timeout=15000)
+    recipient_field.fill(recipient)
+
+    if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", recipient):
+        recipient_field.press("Enter")
+        return recipient
+
+    time.sleep(0.8)
+    options = page.locator('[role="option"]:visible')
+    matches = []
+    for index in range(options.count()):
+        option = options.nth(index)
+        label = " ".join(option.inner_text().split())
+        if recipient.casefold() in label.casefold():
+            matches.append(option)
+    if len(matches) == 1:
+        label = matches[0].inner_text()
+        email_match = re.search(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", label)
+        matches[0].click()
+        return email_match.group(0) if email_match else recipient
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Gmail found multiple contacts matching {recipient}; please provide an email address."
+        )
+
+    address = _resolve_recipient(recipient)
+    if address:
+        recipient_field.fill(address)
+        recipient_field.press("Enter")
+        return address
+    raise RuntimeError(
+        f"Gmail could not find a contact matching {recipient}; please provide their email address."
     )
-    _open_url(url)
-    return "Gmail draft is ready. Check it and press Send."
+
+
+def _attach_email_file(page, file_path: Path) -> None:
+    """Attach a local file to the active Gmail draft."""
+    with page.expect_file_chooser(timeout=15000) as chooser_info:
+        page.get_by_role("button", name=re.compile(r"attach files", re.IGNORECASE)).click()
+    chooser_info.value.set_files(str(file_path))
+
+
+def compose_email(
+    to: str,
+    subject: str,
+    body: str,
+    attachment: str | None = None,
+) -> str:
+    """Open Gmail's visible Compose window and prepare an editable email draft."""
+    global _active_email_draft
+    file_path = None
+    if attachment:
+        try:
+            file_path = Path(attachment).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError):
+            return f"I couldn't find the attachment file: {attachment}"
+        if not file_path.is_file():
+            return f"The attachment is not a file: {file_path}"
+
+    confirmation = f"Open Gmail Compose and prepare an editable email to {to} with subject '{subject}'?"
+    if file_path:
+        confirmation += f" Attach {file_path}?"
+    confirmation += " You will review or edit the draft and press Send yourself."
+    if not confirm(confirmation):
+        return "Okay, I didn't open Gmail."
+
+    page = _get_page()
+    page.bring_to_front()
+    if "mail.google.com" not in page.url:
+        page.goto(
+            "https://mail.google.com/mail/u/0/#inbox",
+            wait_until="domcontentloaded",
+            timeout=20000,
+        )
+    compose = page.get_by_role(
+        "button", name=re.compile(r"^compose$", re.IGNORECASE)
+    ).first
+    compose.wait_for(state="visible", timeout=30000)
+    compose.click()
+    subject_field, body_field = _gmail_compose_fields(page)
+    subject_field.wait_for(state="visible", timeout=15000)
+    _active_email_draft = {"page": page}
+
+    try:
+        address = _search_gmail_recipient(page, to)
+    except Exception as error:
+        return f"Gmail Compose is open, but I couldn't select the recipient: {error}"
+    subject_field.fill(subject)
+    body_field.fill(body)
+    if file_path:
+        try:
+            _attach_email_file(page, file_path)
+        except Exception as error:
+            return f"Gmail draft is open for review and editing, but I couldn't attach {file_path}: {error}"
+        _active_email_draft.update(
+            {"recipient": address, "attachment": str(file_path)}
+        )
+        return "Gmail Compose is open with the recipient and file attached. Review or edit this draft, then press Send."
+    _active_email_draft.update({"recipient": address})
+    return "Gmail Compose is open with the recipient. Review or edit this draft, then press Send."
+
+
+def edit_email_draft(
+    subject: str | None = None,
+    body: str | None = None,
+) -> str:
+    """Update the active Gmail compose window without opening a new draft."""
+    global _active_email_draft
+    if not _active_email_draft:
+        return "There is no active Kira email draft to edit. Ask me to compose the email first."
+
+    page = _active_email_draft["page"]
+    try:
+        subject_field, body_field = _gmail_compose_fields(page)
+        subject_field.wait_for(state="visible", timeout=5000)
+        if subject is not None:
+            subject_field.fill(subject)
+        if body is not None:
+            body_field.fill(body)
+    except Exception as error:
+        _active_email_draft = None
+        return f"I couldn't update the open Gmail draft: {error}. The draft was not recreated."
+    return "Updated the current Gmail draft in place. Review it and press Send when ready."
+
+
+def _resolve_email_attachment(
+    attachment: str | None,
+    position: str | None,
+) -> Path | None:
+    if attachment:
+        candidate = Path(attachment).expanduser()
+        if candidate.is_file():
+            return candidate.resolve()
+        matches = [
+            path for path in _search_results
+            if path.is_file() and path.name.casefold() == candidate.name.casefold()
+        ]
+        if not matches:
+            search_files(attachment)
+            matches = [
+                path for path in _search_results
+                if path.is_file() and path.name.casefold() == candidate.name.casefold()
+            ]
+        if len(matches) == 1:
+            return matches[0].resolve()
+        if len(matches) > 1:
+            raise RuntimeError(
+                f"More than one file is named {candidate.name}; specify its full path."
+            )
+
+    if position:
+        positions = {
+            "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+            "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+        }
+        index = positions.get(position.strip().lower())
+        if index is None and position.strip().isdigit():
+            index = int(position.strip())
+        if index and 1 <= index <= len(_search_results):
+            candidate = _search_results[index - 1]
+            if candidate.is_file():
+                return candidate.resolve()
+            raise RuntimeError(f"The selected result is not a file: {candidate.name}")
+
+    return None
+
+
+def _find_open_gmail_compose():
+    if _context is None:
+        _get_page()
+    pages = list(_context.pages) if _context is not None else []
+    active_page = (
+        _active_email_draft.get("page")
+        if _active_email_draft
+        else None
+    )
+    if active_page is not None:
+        pages = [active_page] + [page for page in pages if page is not active_page]
+    open_compose_pages = []
+    for page in pages:
+        try:
+            if page.is_closed() or "mail.google.com" not in page.url:
+                continue
+            subject_field, body_field = _gmail_compose_fields(page)
+            if subject_field.is_visible() and body_field.is_visible():
+                if page is active_page:
+                    return page
+                open_compose_pages.append(page)
+        except Exception:
+            continue
+    if len(open_compose_pages) > 1:
+        raise RuntimeError(
+            "More than one Gmail compose window is open. Leave only the intended draft open."
+        )
+    return open_compose_pages[0] if open_compose_pages else None
+
+
+def attach_file_to_email_draft(
+    attachment: str | None = None,
+    position: str | None = None,
+) -> str:
+    """Attach a found local file to the already-open Gmail compose window."""
+    global _active_email_draft
+    try:
+        file_path = _resolve_email_attachment(attachment, position)
+    except RuntimeError as error:
+        return str(error)
+    if file_path is None:
+        return "I couldn't identify one file to attach. Give me the exact filename or full path."
+    try:
+        page = _find_open_gmail_compose()
+    except RuntimeError as error:
+        return str(error)
+    if page is None:
+        return "I couldn't find an open Gmail Compose window. I did not open a new draft."
+    if not confirm(f"Attach {file_path.name} to the currently open Gmail draft?"):
+        return "Okay, I didn't attach the file."
+    try:
+        page.bring_to_front()
+        _attach_email_file(page, file_path)
+    except Exception as error:
+        return f"I couldn't attach {file_path.name} to the open Gmail draft: {error}"
+    if _active_email_draft:
+        _active_email_draft.update({"page": page, "attachment": str(file_path)})
+    else:
+        _active_email_draft = {"page": page, "attachment": str(file_path)}
+    return f"Attached {file_path.name} to the currently open Gmail draft. I did not send it."
 
 
 def _tool(
@@ -1875,6 +2155,7 @@ TOOL_FUNCS: dict[str, ToolFunction] = {
     "open_search_result": open_search_result,
     "press_keys": press_keys,
     "take_screenshot": take_screenshot,
+    "click_screen": click_screen,
     "lock_screen": lock_screen,
     "power": power,
     "run_command": run_command,
@@ -1882,40 +2163,45 @@ TOOL_FUNCS: dict[str, ToolFunction] = {
     "whatsapp_search_contact": whatsapp_search_contact,
     "whatsapp_send_message": whatsapp_send_message,
     "compose_email": compose_email,
+    "edit_email_draft": edit_email_draft,
+    "attach_file_to_email_draft": attach_file_to_email_draft,
 }
 
 TOOLS = [
-    _tool("play_youtube", "Search YouTube and play a song or video.", {"song": {"type": "string"}}, ["song"]),
-    _tool("search_youtube", "Open YouTube search results without starting a video.", {"query": {"type": "string"}}, ["query"]),
-    _tool("youtube_control", "Control the playing YouTube video or scroll YouTube. Forward and back seek by 10 seconds per count; count defaults to one.", {"action": {"type": "string", "enum": ["pause", "play", "mute", "unmute", "fullscreen", "forward", "back", "next", "scroll_down", "scroll_up", "top", "bottom"]}, "count": {"type": "integer", "minimum": 1, "maximum": 100}}, ["action"]),
-    _tool("web_search", "Search Google in the browser.", {"query": {"type": "string"}}, ["query"]),
-    _tool("open_app", "Open an application on the laptop.", {"name": {"type": "string"}}, ["name"]),
-    _tool("get_time", "Get the current time and date."),
-    _tool("open_file", "Find and open a file by (part of) its name.", {"name": {"type": "string"}}, ["name"]),
-    _tool("open_folder", "Open a folder on the laptop.", {"name": {"type": "string"}}, ["name"]),
-    _tool("close_app", "Close a running application.", {"name": {"type": "string"}}, ["name"]),
-    _tool("set_volume", "Change the system volume.", {"action": {"type": "string", "enum": ["up", "down", "mute", "unmute"]}}, ["action"]),
-    _tool("set_brightness", "Increase or decrease laptop display brightness. Each count changes brightness by 10 percentage points; count defaults to one.", {"action": {"type": "string", "enum": ["up", "down"]}, "count": {"type": "integer", "minimum": 1, "maximum": 100}}, ["action"]),
-    _tool("type_text", "Type text into the focused window.", {"text": {"type": "string"}}, ["text"]),
-    _tool("save_file", "Save the currently open Notepad document with a file name.", {"filename": {"type": "string"}}, ["filename"]),
-    _tool("clear_text", "Clear all text in the currently open Notepad document."),
-    _tool("scroll_page", "Scroll the active window.", {"action": {"type": "string", "enum": ["up", "down", "top", "bottom"]}}, ["action"]),
-    _tool("explorer_back", "Go back in the active Windows folder/Explorer window."),
-    _tool("explorer_forward", "Go forward in the active Windows folder/Explorer window."),
-    _tool("search_in_explorer", "Search in the currently open Windows Explorer folder.", {"query": {"type": "string"}}, ["query"]),
-    _tool("open_visible_search_result", "Open the numbered item in the visible Windows Explorer search results.", {"position": {"type": "string"}}, ["position"]),
-    _tool("open_item", "Open a numbered file or folder from the top of the most recently opened folder.", {"position": {"type": "string"}, "kind": {"type": "string", "enum": ["any", "file", "folder"]}}, ["position"]),
-    _tool("search_files", "Search for files or folders by name.", {"query": {"type": "string"}}, ["query"]),
-    _tool("open_search_result", "Open a numbered result from the latest file or folder search.", {"position": {"type": "string"}}, ["position"]),
-    _tool("press_keys", "Press a keyboard shortcut.", {"keys": {"type": "string"}}, ["keys"]),
-    _tool("take_screenshot", "Take a screenshot of the screen."),
-    _tool("lock_screen", "Lock the computer screen."),
-    _tool("power", "Sleep, restart or shut down the computer.", {"action": {"type": "string", "enum": ["sleep", "restart", "shutdown"]}}, ["action"]),
-    _tool("run_command", "Run a terminal command.", {"command": {"type": "string"}}, ["command"]),
-    _tool("type_password", "Type a saved password using its label.", {"label": {"type": "string"}}, ["label"]),
-    _tool("whatsapp_search_contact", "Open WhatsApp Web and search for a contact or chat.", {"contact": {"type": "string"}}, ["contact"]),
-    _tool("whatsapp_send_message", "Search for a WhatsApp contact and send a message after confirmation.", {"contact": {"type": "string"}, "message": {"type": "string"}}, ["contact", "message"]),
-    _tool("compose_email", "Create a complete, polite email from the user's request without inventing facts, resolve 'to' as an email address or saved contact name in contacts.json, and open a Gmail draft for the user to review and send.", {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, ["to", "subject", "body"]),
+    _tool("play_youtube", "Find and start playing the requested song or video on YouTube. Use when the user wants playback to begin, not just a list of search results. The song argument is the complete title, artist, or video topic.", {"song": {"type": "string", "description": "Full song, artist, or video topic to play."}}, ["song"]),
+    _tool("search_youtube", "Search YouTube and show matching results without starting playback. Use when the user wants to browse or choose a video; use play_youtube when they ask to play one.", {"query": {"type": "string", "description": "The complete topic, title, or phrase to search for on YouTube."}}, ["query"]),
+    _tool("youtube_control", "Control the currently playing YouTube video: pause, play, mute, unmute, fullscreen, seek forward/back, go to next video, or scroll YouTube results. Do not use for general computer volume or page scrolling. Forward/back moves 10 seconds per count; count defaults to one.", {"action": {"type": "string", "enum": ["pause", "play", "mute", "unmute", "fullscreen", "forward", "back", "next", "scroll_down", "scroll_up", "top", "bottom"], "description": "Requested YouTube playback or results-page action."}, "count": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Number of 10-second seek intervals; only relevant to forward/back."}}, ["action"]),
+    _tool("web_search", "Search the web using Google and open the results. Use for general web facts, current information, or topics not specifically intended for YouTube or local files.", {"query": {"type": "string", "description": "The complete web search query, preserving the user's key details."}}, ["query"]),
+    _tool("open_app", "Launch an application or website by its name. Use for apps/sites such as Chrome, Notepad, Gmail, or YouTube; use open_file/open_folder when the user specifically asks for a local file or folder.", {"name": {"type": "string", "description": "Application or website name to launch."}}, ["name"]),
+    _tool("get_time", "Tell the user the current local time and date. Use only when they ask what time/date it is."),
+    _tool("open_file", "Find and open a local file by its full or partial filename. Use for documents/files on the computer, not applications or websites.", {"name": {"type": "string", "description": "Full or partial filename to locate and open."}}, ["name"]),
+    _tool("open_folder", "Find and open a local folder by name. Use for directories on the computer, not files, apps, or websites.", {"name": {"type": "string", "description": "Folder name or known special folder such as Downloads."}}, ["name"]),
+    _tool("close_app", "Close the named running application. Use only when the user asks to close an app; do not use for closing a file, browser tab, or window unless they clearly mean the application.", {"name": {"type": "string", "description": "Name of the application to close."}}, ["name"]),
+    _tool("set_volume", "Change the computer's audio output volume or mute state. Use instead of youtube_control when the request is about system/laptop volume rather than a video.", {"action": {"type": "string", "enum": ["up", "down", "mute", "unmute"], "description": "Increase, decrease, mute, or unmute system audio."}}, ["action"]),
+    _tool("set_brightness", "Increase or decrease the laptop display brightness. Each count changes brightness by 10 percentage points; count defaults to one.", {"action": {"type": "string", "enum": ["up", "down"], "description": "Raise or lower display brightness."}, "count": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Number of 10-percentage-point changes."}}, ["action"]),
+    _tool("type_text", "Type the exact user-provided text into the currently focused window. Use for literal text entry, not for generating a document or sending a message.", {"text": {"type": "string", "description": "Exact text to type without rewriting."}}, ["text"]),
+    _tool("save_file", "Save the currently open Notepad document using the requested filename. Use only when the user asks to save the current document.", {"filename": {"type": "string", "description": "Filename or path to save the current Notepad document as."}}, ["filename"]),
+    _tool("clear_text", "Clear all text from the currently open Notepad document. Use only when the user explicitly asks to clear or delete its text."),
+    _tool("scroll_page", "Scroll the active non-YouTube page or window up/down, or jump to its top/bottom. Use youtube_control for YouTube.", {"action": {"type": "string", "enum": ["up", "down", "top", "bottom"], "description": "Scroll direction or page position."}}, ["action"]),
+    _tool("explorer_back", "Navigate Windows File Explorer to the previously visited folder. Use only for Explorer folder navigation."),
+    _tool("explorer_forward", "Navigate Windows File Explorer to the next folder in its history. Use only for Explorer folder navigation."),
+    _tool("search_in_explorer", "Search for a file/folder in the currently open Windows Explorer location. Use when the user specifies a local search or current folder; use web_search for internet searches.", {"query": {"type": "string", "description": "Filename or folder name to search for in the current Explorer location."}}, ["query"]),
+    _tool("open_visible_search_result", "Open a numbered result currently visible in the Windows Explorer search results. Use only when the user refers to a visible result by position.", {"position": {"type": "string", "description": "Visible result position, such as first or 2."}}, ["position"]),
+    _tool("open_item", "Open a numbered file or folder from the top of the most recently opened folder. Use only when the user refers to an item by its position in that folder.", {"position": {"type": "string", "description": "Item position, such as first or 2."}, "kind": {"type": "string", "enum": ["any", "file", "folder"], "description": "Whether the numbered item must be a file, folder, or either."}}, ["position"]),
+    _tool("search_files", "Search the computer for files or folders by name. Use for broad local searches across locations; use search_in_explorer when the user limits the search to the currently open Explorer folder, and web_search for web queries. Results include full local paths; when searching for an email attachment, pass the matching path to attach_file_to_email_draft and do not open the file.", {"query": {"type": "string", "description": "Filename or folder name to find on the computer."}}, ["query"]),
+    _tool("open_search_result", "Open a numbered result from the assistant's most recent computer-wide file/folder search. Use only when the user selects one of those results by position.", {"position": {"type": "string", "description": "Position of the result, such as first or 2."}}, ["position"]),
+    _tool("press_keys", "Press the requested keyboard key or shortcut in the focused window, such as Enter or Ctrl+S. Do not use to type ordinary text.", {"keys": {"type": "string", "description": "Key name or shortcut to press."}}, ["keys"]),
+    _tool("take_screenshot", "Capture a screenshot of the current desktop/screen and report the resulting file or image. Use only when the user asks to capture or inspect the screen."),
+    _tool("click_screen", "Click one clearly identified target using coordinates from the latest live screenshot. Coordinates must be in screenshot-image pixels; describe the exact visible target and do not guess. The user confirms before the click. Use only when KIRA_SCREEN_CONTEXT is enabled; never use this to click Send or another prohibited action.", {"x": {"type": "integer", "minimum": 0, "description": "Horizontal pixel coordinate in the latest screenshot image."}, "y": {"type": "integer", "minimum": 0, "description": "Vertical pixel coordinate in the latest screenshot image."}, "target": {"type": "string", "description": "Visible control the user explicitly asked to click, e.g. Gmail's Attach files button."}}, ["x", "y", "target"]),
+    _tool("lock_screen", "Lock the computer's screen immediately. Use only when the user asks to lock the computer or screen."),
+    _tool("power", "Put the computer to sleep, restart it, or shut it down. This is a disruptive action; use only for a clear, explicit user request.", {"action": {"type": "string", "enum": ["sleep", "restart", "shutdown"], "description": "Power operation explicitly requested by the user."}}, ["action"]),
+    _tool("run_command", "Run a terminal command on the user's computer. Use only when the user explicitly asks to execute a command; do not infer or construct commands for unrelated requests.", {"command": {"type": "string", "description": "Exact command the user asked to run."}}, ["command"]),
+    _tool("type_password", "Retrieve and type a saved password using its label, only when the user explicitly requests it. Never disclose or repeat the password in a response.", {"label": {"type": "string", "description": "Saved credential label explicitly provided by the user."}}, ["label"]),
+    _tool("whatsapp_search_contact", "Open WhatsApp Web and find the specified contact or chat without sending a message. Use when the user wants to locate/open a chat.", {"contact": {"type": "string", "description": "Contact or chat name to search for."}}, ["contact"]),
+    _tool("whatsapp_send_message", "Send the specified WhatsApp message to a contact after confirmation. Use only when the user explicitly asks to send a message; for composing email use compose_email.", {"contact": {"type": "string", "description": "WhatsApp contact name."}, "message": {"type": "string", "description": "Exact message to send."}}, ["contact", "message"]),
+    _tool("compose_email", "Open the visible Gmail inbox, click Compose, search/resolve the recipient in the To field, and fill the subject and body in that same visible compose window. Use only for a new email, never for edits to a current Kira draft. Never click Send: leave the draft for the user to review and send.", {"to": {"type": "string", "description": "Recipient name to search in Gmail contacts, or a full email address."}, "subject": {"type": "string", "description": "Concise subject based on the full user request; do not invent facts."}, "body": {"type": "string", "description": "Complete, polite email body preserving the user's details."}, "attachment": {"type": "string", "description": "Optional exact local path of a file the user explicitly asked to attach."}}, ["to", "subject", "body"]),
+    _tool("edit_email_draft", "Edit the subject and/or body in the currently open Kira Gmail Compose window. Use for revisions or additions to the same email; this updates the existing draft in place and must not open another Compose window. Never send the draft.", {"subject": {"type": "string", "description": "Replacement subject; omit to keep the current subject unchanged."}, "body": {"type": "string", "description": "Replacement full body; omit to keep the current body unchanged."}}),
+    _tool("attach_file_to_email_draft", "Attach a local file to the already-open Gmail Compose window, including a draft opened manually by the user. Never create a new draft and never send. If the exact local file is unknown, use search_files first; do not open the file just to attach it. Confirm the attachment with the user.", {"attachment": {"type": "string", "description": "Exact full path or unique filename of the local file."}, "position": {"type": "string", "description": "Optional numbered result from the most recent local file search, if the user selected by number."}}),
 ]
 
 

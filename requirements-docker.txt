@@ -2,6 +2,7 @@
 # (a container cannot reach your microphone anyway).
 playwright
 pyautogui
+Pillow>=11.0.0
 pyttsx3
 httpx
 numpy

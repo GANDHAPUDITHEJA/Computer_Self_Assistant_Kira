@@ -7,12 +7,14 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -23,7 +25,21 @@ from tools import configure_runtime, shutdown_browser
 HOST = "127.0.0.1"
 PORT = 8000
 
-app = FastAPI(title="Local Voice Assistant")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    if assistant_fast.uses_local_stt():
+        warmup = threading.Thread(
+            target=assistant_fast.warm_up_local_speech,
+            name="local-stt-warmup",
+            daemon=True,
+        )
+        app.state.local_stt_warmup = warmup
+        warmup.start()
+    yield
+
+
+app = FastAPI(title="Local Voice Assistant", lifespan=lifespan)
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 speech_until = 0.0
 speech_enabled = replies_spoken_by_default()
@@ -108,10 +124,6 @@ class ConfirmRequest(BaseModel):
 
 class SpeechRequest(BaseModel):
     enabled: bool
-
-
-class SpeechSynthesisRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=5000)
 
 
 class SearchRequest(BaseModel):
@@ -333,6 +345,8 @@ def voice_start() -> dict[str, Any]:
                     text = wake
                 if not text:
                     continue
+                if assistant_fast.fast_ack_enabled():
+                    ui_speak("One moment.")
                 chat(ChatRequest(text=text))
                 publish("state.changed", {"state": "listening", "detail": "Listening"})
         except Exception as error:
@@ -379,27 +393,6 @@ def set_speech(request: SpeechRequest) -> dict[str, bool]:
     global speech_enabled
     speech_enabled = request.enabled
     return {"enabled": speech_enabled}
-
-
-@app.post("/api/speech/synthesize")
-def speech_synthesize(request: SpeechSynthesisRequest) -> Response:
-    global speech_until
-    from edge_tts_space import duration_seconds, synthesize
-
-    speech_until = time.time() + 120
-    duration = min(12.0, 0.6 + 0.08 * len(request.text))
-    try:
-        audio = synthesize(request.text)
-        duration = duration_seconds(audio)
-        return Response(
-            content=audio,
-            media_type="audio/mpeg",
-            headers={"Cache-Control": "no-store"},
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    finally:
-        speech_until = time.time() + duration + 0.5
 
 
 @app.get("/api/events")

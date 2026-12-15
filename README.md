@@ -5,8 +5,8 @@ Kira lets you control your laptop by talking or typing, in **English, Telugu, or
 I will be late", and Kira does it: it opens Chrome, plays the song, searches Google, or writes a
 polite Gmail draft using your details for a saved contact to review and send.
 
-It runs on your own computer. The language models and speech recognition can be free
-(Groq / OpenRouter free tiers, or fully local with Ollama and Whisper).
+It runs on your own computer. Speech recognition and speech output are local by default;
+reasoning can use Groq, Gemini, OpenRouter, or local Ollama.
 
 ---
 
@@ -16,29 +16,25 @@ It runs on your own computer. The language models and speech recognition can be 
   You speak or type
           |
           v
-  [1] Speech-to-text          Whisper (Groq cloud, or local). Skipped for typed text.
+  [1] Speech-to-text          Local faster-whisper by default. Skipped for typed text.
           |
           v
-  [2] Telugu / Tenglish       commands.py rewrites common Telugu commands into the
-      normaliser              English forms the router understands.
-          |
+  [2] Full-request reasoning  Groq -> Gemini -> OpenRouter -> Ollama (first one that works).
+                |                 The LLM receives the complete request and chooses tools
+                |                 from their descriptions; tool results guide follow-up steps.
           v
-  [3] Fast router             Regex shortcuts for common commands (play, search, open,
-          |                   volume ...). Instant, and uses no LLM.
-          | no match
-          v
-  [4] LLM with tool calling   Groq -> OpenRouter -> Ollama (first one that works).
-          |                   The LLM picks a tool and fills in its arguments.
-          v
-  [5] Confirmation            Asked first for risky actions: shutdown/restart, shell
+  [3] Confirmation            Asked first for risky actions: shutdown/restart, shell
           |                   commands, typing a password, WhatsApp messages, email.
           v
-  [6] Tool runs               Chrome / YouTube, apps, keyboard and mouse, files,
+  [4] Tool runs               Chrome / YouTube, apps, keyboard and mouse, files,
           |                   volume, Gmail draft ...
           v
-  [7] Reply                   Shown as text and spoken aloud (Edge-TTS Neerja for English
-                              and Shruti for Telugu).
+  [5] Reply                   Shown as text and spoken with an installed local voice.
 ```
+
+  The old regex shortcut router is disabled by default. Set
+  `KIRA_LEGACY_DIRECT_ROUTER=true` in `.env` only if you specifically want those
+  shortcuts instead of model-first interpretation.
 
 **Three ways to use it**
 
@@ -49,13 +45,30 @@ It runs on your own computer. The language models and speech recognition can be 
 | Docker | The web UI with typed chat only. Searches and YouTube come back as clickable links. It cannot control your laptop. |
 
 **Wake word.** In voice mode say "Hey Kira" (the older word "Jarvis" also works). Kira finds the
-wake word by transcribing short recordings, so it keeps making speech-to-text requests while it
-listens. On a free cloud tier this can hit rate limits; use `STT=local` to avoid that.
+wake word by transcribing short recordings. Local Whisper is the default, and its model warms up
+in the background when the UI or terminal voice mode starts. Set `STT=groq` only if you prefer
+cloud speech recognition. Voice requests get a brief local acknowledgment after transcription;
+the console reports STT and assistant-turn durations. Actual latency varies with CPU, network,
+and whether local or cloud screen vision is enabled.
 
-**Safety.** Risky actions always ask first. Gmail is never sent for you: Kira opens a pre-filled
-draft and you press Send. Edge-TTS sends assistant reply text to the Hugging Face Space to create
-English or Telugu audio; microphone audio is not sent to the Space. The server only listens on your own
-computer (`127.0.0.1`) and rejects requests from other sites.
+**Live screen context.** Set `KIRA_SCREEN_CONTEXT=true` and configure
+`OLLAMA_VISION_MODEL` to an installed vision-capable Ollama model. Each assistant
+turn then includes a fresh in-memory screenshot for that local Ollama model only;
+screen-enabled turns do not fall back to cloud LLM providers. When asked to click
+a visible control, Kira uses screenshot coordinates, asks before clicking, then
+captures the updated screen before choosing the next action. For a faster, single-call
+cloud vision-plus-tool flow, explicitly also set `KIRA_CLOUD_SCREEN_CONTEXT=true`,
+choose `KIRA_SCREEN_CLOUD_PROVIDER=groq` or `gemini`, and configure that provider's
+screen-capable tool-calling model. In cloud mode, the screenshot is sent only to that
+selected provider and is not retried through another provider. Leave cloud mode off
+to keep screenshots local.
+
+**Safety.** Risky actions always ask first. For email, Kira brings Gmail forward, clicks Compose,
+searches the recipient in Gmail, and fills the open draft. Follow-up edits update that same open
+draft. Kira never clicks Send; review and send it yourself. The built-in voice paths use
+local speech recognition and installed voices; no audio or reply text is sent to a speech
+service by default. The server only listens on your own computer (`127.0.0.1`) and rejects
+requests from other sites.
 
 ---
 
@@ -66,13 +79,13 @@ computer (`127.0.0.1`) and rejects requests from other sites.
 | Languages | Python 3.10 or newer (3.12 is what it was tested with), TypeScript |
 | Web UI | React + TypeScript, built with Vite |
 | Backend API | FastAPI + Uvicorn; live updates to the page over Server-Sent Events (`/api/events`) |
-| Speech-to-text | Whisper: Groq cloud (`whisper-large-v3-turbo` by default) or local `faster-whisper`; microphone via `sounddevice` + `numpy` |
-| Understanding | An LLM with tool calling through the OpenAI-compatible API (`openai` SDK): Groq, OpenRouter, Ollama (local) or any custom endpoint, tried in order |
-| Command shortcuts | Regex router in `assistant_fast.py` + Telugu normaliser in `commands.py` |
-| Text-to-speech | Edge-TTS via the Hugging Face Space: en-IN-NeerjaNeural for English and te-IN-ShrutiNeural for Telugu. |
+| Speech-to-text | Local `faster-whisper` by default, optional Groq cloud Whisper; microphone via `sounddevice` + `numpy` |
+| Understanding | An LLM with tool calling through the OpenAI-compatible API (`openai` SDK): Groq, Gemini, OpenRouter, Ollama (local) or any custom endpoint, tried in order |
+| Request routing | Model-first tool selection using the complete request; optional legacy regex shortcuts |
+| Text-to-speech | Local installed voices: browser speech synthesis in the UI and `pyttsx3` in the terminal. |
 | Browser control | Your installed Google Chrome, controlled with Playwright over the Chrome DevTools Protocol (port 9222) |
 | Desktop control | `pyautogui` (keyboard, mouse, screenshots); `pywin32` for window focus (Windows only) |
-| Secrets and config | `keyring` (your system's credential store) for saved passwords; `python-dotenv` for `.env`; `HF_TOKEN` for Edge-TTS |
+| Secrets and config | `keyring` (your system's credential store) for saved passwords; `python-dotenv` for `.env` |
 | Packaging | Docker (Ubuntu 24.04, `tini`, Xvfb) and docker-compose |
 | Tests | `pytest` |
 
@@ -83,7 +96,7 @@ assistant_fast.py     Entry point: voice loop, speech-to-text, router, LLM provi
 assistant_ui.py       FastAPI server for the web UI (chat, voice, confirm, events)
 tools.py              The tools Kira can call (about 30): YouTube, search, apps, files,
                       keyboard, volume, WhatsApp, Gmail draft, ...
-commands.py           Telugu/Tenglish normaliser and the file-vs-web search decision
+commands.py           Telugu/Tenglish normaliser used by the optional legacy router
 web/                  React + Vite web UI (src/App.tsx, src/styles.css)
 tests/                pytest tests
 Dockerfile, docker-compose.yml, requirements-docker.txt, .dockerignore
@@ -114,10 +127,9 @@ copy contacts.example.json contacts.json
 
 Then:
 
-1. Open `.env` in Notepad and paste a free Groq key after `GROQ_API_KEY=` (get one at
-   console.groq.com). The same key powers the LLM and the speech recognition.
-2. Add a Hugging Face access token after `HF_TOKEN=` for Edge-TTS English and Telugu speech. Create
-   one at https://huggingface.co/settings/tokens; the token is required to call the Space.
+1. Add a Groq API key after `GROQ_API_KEY=` for cloud reasoning (get one at console.groq.com).
+   Local Whisper and installed system voices handle speech by default.
+2. Optionally add `GEMINI_API_KEY` and a model name in `GEMINI_MODEL` to enable Gemini reasoning.
 3. Open `contacts.json` and put in your real contacts (used by the email feature).
 4. Start the web UI:
 
@@ -194,18 +206,26 @@ Keep `127.0.0.1:` in the port mapping so the page stays private to your computer
 
 | Setting | Meaning |
 |---|---|
-| `PROVIDER_ORDER` | LLMs to try in order. Default `groq,openrouter,ollama`. |
+| `PROVIDER_ORDER` | LLMs to try in order. Default `groq,gemini,openrouter,ollama`. |
+| `KIRA_LEGACY_DIRECT_ROUTER` | `false` (default): LLM interprets the full prompt before tools run. Set `true` to opt into the older regex shortcut router. |
 | `GROQ_API_KEY`, `GROQ_MODEL` | Groq key and model (default `llama-3.3-70b-versatile`). |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional Google AI Studio key and model. The chosen model must support function calling. |
+| `GROQ_SCREEN_MODEL`, `GEMINI_SCREEN_MODEL` | Optional vision-capable tool-calling models for cloud screen mode. Set the one matching `KIRA_SCREEN_CLOUD_PROVIDER`. |
 | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | OpenRouter key and model (default `openrouter/free`). |
 | `OLLAMA_MODEL` | Local Ollama model (default `qwen2.5:7b`). Needs Ollama running on your PC. |
+| `OLLAMA_VISION_MODEL` | Installed local Ollama vision model, required for live screen context. |
+| `OLLAMA_TIMEOUT` | Local Ollama request timeout in seconds (default `180`), allowing time for large models to load and analyze screenshots. |
+| `KIRA_SCREEN_CONTEXT` | `false` (default) or `true`. Enables a fresh screenshot for each turn. Stays local unless cloud screen mode is explicitly enabled. |
+| `KIRA_CLOUD_SCREEN_CONTEXT` | `false` (default). Set `true` together with `KIRA_SCREEN_CONTEXT=true` to send screenshots to one selected cloud provider. |
+| `KIRA_SCREEN_CLOUD_PROVIDER` | `groq` (default) or `gemini`. Cloud screen images are sent only to this provider, with no provider fallback. |
 | `CUSTOM_BASE_URL`, `CUSTOM_API_KEY`, `CUSTOM_MODEL` | Any OpenAI-compatible server. Use `PROVIDER_ORDER=custom`. |
-| `STT` | `groq` (cloud) or `local` (faster-whisper on your PC). Without a Groq key it falls back to local. |
+| `STT` | `local` (default, faster-whisper on your PC) or `groq` (cloud). |
 | `GROQ_STT_MODEL` | Cloud speech model. `whisper-large-v3` is slower but better for Telugu. |
 | `STT_LANGUAGE` | Empty (default) = auto-detect; use `te` for Telugu-only or `en` for English-only speech. |
 | `STT_PROMPT` | Hint words for Kira, common commands, and app names to improve transcription. |
 | `LOCAL_WHISPER_SIZE` | `base`, `small` (default) or `medium` for local speech recognition. |
 | `SPEAK_REPLIES` | `true` (default) or `false`. `false` turns Kira's spoken replies off in the terminal and the web UI; replies still appear as text. |
-| `HF_TOKEN` | Hugging Face access token required by the Edge-TTS Space for Neerja English and Shruti Telugu speech. Create one at https://huggingface.co/settings/tokens, add it to `.env`, and never commit it. |
+| `KIRA_FAST_ACK` | `true` (default) speaks a brief local acknowledgment while Kira processes a voice request. |
 | `CHROME_PROFILE_DIR` | Folder for the Chrome profile Kira controls (default in `.env.example`: `kira_chrome_profile`). |
 | `CHROME_PATH` | Only if Kira cannot find Chrome by itself. |
 
@@ -216,6 +236,8 @@ Keep `127.0.0.1:` in the port mapping so the page stays private to your computer
 - **Terminal:** the same `.env` setting. Replies are still printed on screen.
 
 This only silences Kira's replies. You can still speak to Kira with the microphone.
+The web UI uses only installed local browser voices; install a local voice for a language if
+the page reports that none is available.
 
 ## 6. Things you can say
 
@@ -224,16 +246,22 @@ This only silences Kira's replies. You can still speak to Kira with the micropho
 - "open youtube" / "యూట్యూబ్ ఓపెన్ చెయ్యి", "open gmail", "open whatsapp web"
 - "pause", "mute", "volume up" / "వాల్యూమ్ పెంచు"
 - "find resume" or "search file budget" (files on your laptop; plain "search ..." means Google)
-- "email Rahul that I will be late tomorrow" (asks first, then opens a Gmail draft)
+- "email Rahul that I will be late tomorrow" (asks first, opens Gmail Compose, searches Rahul, and prepares the draft)
+- "change the subject to Running late" (updates the currently open Kira draft instead of opening another)
+- "email Rahul this report is attached, attach C:\\Users\\Me\\report.pdf" (opens Compose with the file attached)
+- "attach resume.teja.zip to the email draft" (searches for the file and attaches it to the already-open Gmail draft)
 - Anything else: the LLM works out what to do, in English or Telugu.
 
 Email uses `contacts.json`, for example `{"rahul": "rahul@example.com", "రాహుల్": "rahul@example.com"}`.
 
 ## 7. Privacy
 
-- With `STT=groq`, your audio goes to Groq. Your text commands and tool results go to the LLM
-  provider you use (Groq, OpenRouter, or your custom server).
-- For everything on your own computer, use `STT=local` and `PROVIDER_ORDER=ollama`.
+- With `STT=local`, microphone audio stays on your computer. With `STT=groq`, audio is sent to Groq.
+- Text commands and tool results go to the selected reasoning provider. Screenshots stay local
+  unless both `KIRA_SCREEN_CONTEXT=true` and `KIRA_CLOUD_SCREEN_CONTEXT=true`; cloud screenshots
+  go only to `KIRA_SCREEN_CLOUD_PROVIDER`, without fallback to another provider.
+- Speech output uses installed local voices. For fully local reasoning too, use
+  `STT=local` and `PROVIDER_ORDER=ollama`.
 - Passwords are kept in your system's credential store, typed only after you confirm, and the
   assistant is told never to say them.
 - `.env`, `contacts.json` and the Chrome profile folder hold private data and are git-ignored.
@@ -267,4 +295,4 @@ python -m pytest tests
 - Telugu speech recognition accuracy varies with accent and noise. Risky actions ask first, so
   a misheard command is caught before it does harm.
 - Voice input and laptop control do not work in Docker.
-- Kira opens Gmail drafts but never sends email by itself.
+- Kira edits the current Gmail compose window and can attach a specifically named local file, but never clicks Send.

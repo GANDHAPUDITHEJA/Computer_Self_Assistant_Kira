@@ -1,6 +1,7 @@
 ollama
 playwright
 pyautogui
+Pillow>=11.0.0
 pyttsx3
 httpx
 playsound3
